@@ -1,0 +1,77 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-dev.txt
+
+      - name: Lint
+        run: python -m ruff check .
+
+      - name: Test
+        run: python -m pytest
+
+  # build-windows:
+  #   needs: check
+  #   runs-on: windows-latest
+  #   if: github.event_name == 'workflow_dispatch'
+  #   strategy:
+  #     fail-fast: false
+  #     matrix:
+  #       include:
+  #         - name: classguard-teacher
+  #           entry: src/teacher/main.py
+  #           requirements: requirements-teacher.txt
+  #         - name: classguard-agent
+  #           entry: src/agent/main.py
+  #           requirements: requirements-agent.txt
+  #   steps:
+  #     - uses: actions/checkout@v7
+  #
+  #     - uses: actions/setup-python@v7
+  #       with:
+  #         python-version: "3.14"
+  #         cache: pip
+  #         cache-dependency-path: ${{ matrix.requirements }}
+  #
+  #     - name: Install dependencies
+  #       run: |
+  #         python -m pip install --upgrade pip
+  #         python -m pip install -r ${{ matrix.requirements }} pyinstaller
+  #
+  #     - name: Build ${{ matrix.name }}
+  #       run: python -m PyInstaller --noconfirm --clean --windowed --name ${{ matrix.name }} ${{ matrix.entry }}
+  #
+  #     - uses: actions/upload-artifact@v7
+  #       with:
+  #         name: ${{ matrix.name }}-windows
+  #         path: dist/${{ matrix.name }}/
