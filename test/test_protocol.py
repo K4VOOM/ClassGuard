@@ -45,7 +45,7 @@ def test_class_id_allows_64_characters() -> None:
 
 @pytest.mark.parametrize(
     "bad_class_id",
-    ["", "   ", " 10-A", "10-A ", "\t10-A", "10-A\n", "Room 10 A", "Клас-10", "10/A", "A" * 65],
+    ["", "   ", " 10-A", "10-A ", "\t10-A", "10-A\n", "Room 10 A", "Café-10", "10/A", "A" * 65],
 )
 def test_build_rejects_invalid_class_id(bad_class_id: str) -> None:
     with pytest.raises(ValueError):
@@ -132,7 +132,7 @@ def test_parse_rejects_corrupt_or_oversized_bytes(raw: bytes) -> None:
         {
             "app": APP_NAME,
             "proto": PROTOCOL_VERSION,
-            "class_id": "Клас-10",
+            "class_id": "Café-10",
             "port": DEFAULT_PORT,
             "ts": 100,
         },

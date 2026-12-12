@@ -31,7 +31,8 @@ def send_beacons() -> None:
                 address = get_local_broadcast(local_ip)
                 udp_socket.sendto(packet, (address, DEFAULT_PORT))
 
-            print("відправлено")
+            udp_socket.sendto(packet, ("127.0.0.1", DEFAULT_PORT))
+            print("Sent")
             time.sleep(2)
     except KeyboardInterrupt:
         pass
