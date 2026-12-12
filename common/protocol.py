@@ -1,4 +1,5 @@
 import json
+import re
 import time
 
 APP_NAME = "ClassGuard"
@@ -6,6 +7,7 @@ DEFAULT_PORT = 45454
 PROTOCOL_VERSION = 1
 MAX_PACKET_SIZE = 1500
 REQUIRED_KEYS = frozenset({"app", "proto", "class_id", "port", "ts"})
+CLASS_ID_PATTERN = re.compile(r"[A-Za-z0-9._-]{1,64}")
 
 
 def _is_strict_int(value: object) -> bool:
@@ -13,7 +15,7 @@ def _is_strict_int(value: object) -> bool:
 
 
 def _is_valid_class_id(value: object) -> bool:
-    return isinstance(value, str) and bool(value) and value == value.strip()
+    return isinstance(value, str) and CLASS_ID_PATTERN.fullmatch(value) is not None
 
 
 def build_discovery_packet(
@@ -24,7 +26,7 @@ def build_discovery_packet(
     timestamp = int(time.time()) if ts is None else ts
 
     if not _is_valid_class_id(class_id):
-        raise ValueError("class_id must be a non-empty trimmed string")
+        raise ValueError("class_id must match ^[A-Za-z0-9._-]{1,64}$")
     if not _is_strict_int(port) or not (1 <= port <= 65535):
         raise ValueError("port must be an int in 1..65535")
     if not _is_strict_int(timestamp) or timestamp < 0:
