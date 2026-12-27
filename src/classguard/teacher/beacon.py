@@ -1,9 +1,10 @@
-"""Periodic UDP broadcast of the teacher discovery beacon."""
-
+import argparse
 import logging
+import math
 import secrets
 import socket
 import threading
+from collections.abc import Sequence
 
 from classguard.core.discovery import pack_discovery_beacon
 from classguard.core.protocol import DISCOVERY_PORT
@@ -15,8 +16,6 @@ DEFAULT_BROADCAST_ADDRESS = "255.255.255.255"
 
 
 class BeaconBroadcaster:
-    """Broadcast beacons until stopped, retrying after network send errors."""
-
     def __init__(
         self,
         teacher_id: str,
@@ -25,8 +24,23 @@ class BeaconBroadcaster:
         interval: float = BEACON_INTERVAL_SECONDS,
         broadcast_address: str = DEFAULT_BROADCAST_ADDRESS,
     ) -> None:
-        if interval <= 0:
+        if not isinstance(teacher_id, str) or not teacher_id:
+            raise ValueError("teacher_id must be a non-empty string")
+        if (
+                not isinstance(ws_port, int)
+                or isinstance(ws_port, bool)
+                or not 1 <= ws_port <= 65535
+        ):
+            raise ValueError("ws_port must be an integer from 1 to 65535")
+        if (
+                isinstance(interval, bool)
+                or not isinstance(interval, (int, float))
+                or not math.isfinite(interval)
+                or interval <= 0
+        ):
             raise ValueError("interval must be positive")
+        if not isinstance(broadcast_address, str) or not broadcast_address:
+            raise ValueError("broadcast_address must be a non-empty string")
 
         self.teacher_id = teacher_id
         self.ws_port = ws_port
@@ -34,16 +48,17 @@ class BeaconBroadcaster:
         self.broadcast_address = broadcast_address
 
     def run(self, stop_event: threading.Event) -> None:
-        """Send periodic beacons until stop_event is set.
-
-        The socket is not bound to a fixed source port; the operating system
-        assigns one when the first datagram is sent.
-        """
         destination = (self.broadcast_address, DISCOVERY_PORT)
         reported_send_error = False
 
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp_socket:
             udp_socket.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            logger.info(
+                "Надсилаю маяки вчителя %s на %s:%d",
+                self.teacher_id,
+                self.broadcast_address,
+                DISCOVERY_PORT,
+            )
 
             while not stop_event.is_set():
                 packet = pack_discovery_beacon(
@@ -64,3 +79,38 @@ class BeaconBroadcaster:
                     reported_send_error = False
 
                 stop_event.wait(self.interval)
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="Broadcast ClassGuard teacher beacons")
+    parser.add_argument("--teacher-id", required=True)
+    parser.add_argument("--ws-port", required=True, type=int)
+    parser.add_argument(
+        "--broadcast-address",
+        default=DEFAULT_BROADCAST_ADDRESS,
+    )
+    args = parser.parse_args(argv)
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+    try:
+        broadcaster = BeaconBroadcaster(
+            teacher_id=args.teacher_id,
+            ws_port=args.ws_port,
+            broadcast_address=args.broadcast_address,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
+
+    stop_event = threading.Event()
+    try:
+        broadcaster.run(stop_event)
+    except KeyboardInterrupt:
+        stop_event.set()
+        logger.info("Зупинив надсилання маяків")
+
+
+if __name__ == "__main__":
+    main()
