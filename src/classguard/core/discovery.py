@@ -50,7 +50,7 @@ def parse_discovery_beacon(
     sender_ip: str,
 ) -> dict[str, Any] | None:
     if not isinstance(packet_bytes, bytes):
-        return None
+        return None  # type: ignore[unreachable-code]
 
     try:
         envelope = json.loads(packet_bytes.decode("utf-8"))
