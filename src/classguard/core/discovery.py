@@ -34,9 +34,7 @@ def pack_discovery_beacon(
         sender=teacher_id,
         recipient="*",
         payload={
-            "teacher_id": teacher_id,
             "ws_port": ws_port,
-            "nonce": nonce,
         },
     )
     return json.dumps(
@@ -79,6 +77,8 @@ def parse_discovery_beacon(
         return None
     if envelope["type"] != DISCOVERY_BEACON_TYPE or envelope["to"] != "*":
         return None
+    if "conn_id" in envelope or "seq" in envelope:
+        return None
     if not isinstance(envelope["msg_id"], str) or not envelope["msg_id"]:
         return None
     if not isinstance(envelope["nonce"], str) or not envelope["nonce"]:
@@ -103,21 +103,15 @@ def parse_discovery_beacon(
     payload = envelope["payload"]
     if not isinstance(payload, dict):
         return None
-    if not {"teacher_id", "ws_port", "nonce"}.issubset(payload):
+    if "teacher_id" in payload or "nonce" in payload:
+        return None
+    if "ws_port" not in payload:
         return None
 
-    teacher_id = payload["teacher_id"]
-    nonce = payload["nonce"]
+    teacher_id = envelope["from"]
+    nonce = envelope["nonce"]
     ws_port = payload["ws_port"]
 
-    if not isinstance(teacher_id, str) or not teacher_id:
-        return None
-    if teacher_id != envelope["from"]:
-        return None
-    if not isinstance(nonce, str) or not nonce:
-        return None
-    if nonce != envelope["nonce"]:
-        return None
     if (
         not isinstance(ws_port, int)
         or isinstance(ws_port, bool)

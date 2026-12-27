@@ -29,12 +29,10 @@ class DiscoveryTests(unittest.TestCase):
         self.assertIsNone(envelope["auth"])
         self.assertEqual(
             envelope["payload"],
-            {
-                "teacher_id": "teacher-1",
-                "ws_port": 8765,
-                "nonce": "nonce-1",
-            },
+            {"ws_port": 8765},
         )
+        self.assertNotIn("teacher_id", envelope["payload"])
+        self.assertNotIn("nonce", envelope["payload"])
         self.assertNotIn("ip", envelope)
 
     def test_parse_round_trip_uses_sender_ip(self) -> None:
@@ -96,14 +94,21 @@ class DiscoveryTests(unittest.TestCase):
 
         self.assertIsNone(self.parse_envelope(envelope))
 
+    def test_parse_rejects_beacon_connection_fields(self) -> None:
+        for field, value in (("conn_id", "connection-1"), ("seq", 1)):
+            with self.subTest(field=field):
+                envelope = json.loads(self.packet)
+                envelope[field] = value
+                self.assertIsNone(self.parse_envelope(envelope))
+
     def test_parse_rejects_invalid_payload_or_port(self) -> None:
         invalid_payloads = (
+            {},
             {"teacher_id": "teacher-1", "ws_port": 8765},
-            {"teacher_id": "another-teacher", "ws_port": 8765, "nonce": "nonce-1"},
-            {"teacher_id": "teacher-1", "ws_port": 8765, "nonce": "other-nonce"},
-            {"teacher_id": "teacher-1", "ws_port": True, "nonce": "nonce-1"},
-            {"teacher_id": "teacher-1", "ws_port": 0, "nonce": "nonce-1"},
-            {"teacher_id": "teacher-1", "ws_port": 65536, "nonce": "nonce-1"},
+            {"nonce": "nonce-1", "ws_port": 8765},
+            {"ws_port": True},
+            {"ws_port": 0},
+            {"ws_port": 65536},
         )
         for payload in invalid_payloads:
             with self.subTest(payload=payload):
@@ -115,7 +120,7 @@ class DiscoveryTests(unittest.TestCase):
         packet = (
             b'{"v":"1","type":"DISCOVER_BEACON","msg_id":"x",'
             b'"nonce":"x","from":"x","to":"*","auth":null,'
-            b'"payload":{"teacher_id":"x","nonce":"x","ws_port":'
+            b'"payload":{"ws_port":'
             + b"9" * 5000
             + b"}}"
         )
