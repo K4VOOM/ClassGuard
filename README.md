@@ -95,11 +95,3 @@ python -m classguard.teacher.beacon --teacher-id t1 --ws-port 8765 --broadcast-a
 ping IP_УЧНЯ
 arp -a
 ```
-
-## Що надіслати розробнику
-
-- весь текст з обох вікон PowerShell (або фото екрана);
-- номер кабінету та тип мережі (Wi-Fi чи кабель);
-- вивід `ipconfig` з обох ноутбуків;
-- чи довелося вказувати `--broadcast-address`;
-- чи з'являлося хибне `зник` за 10 хвилин.
