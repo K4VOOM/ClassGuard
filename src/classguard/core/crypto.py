@@ -50,8 +50,6 @@ def save_private_key(private_key: Ed25519PrivateKey, path: Path) -> None:
 
 
 def load_private_key(path: Path) -> Ed25519PrivateKey:
-    if os.name != "nt":
-        os.chmod(path, 0o600)
     return deserialize_private_key(path.read_bytes())
 
 

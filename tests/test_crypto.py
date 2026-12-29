@@ -102,6 +102,21 @@ class CryptoTests(unittest.TestCase):
                 ),
             )
 
+    @unittest.skipIf(os.name == "nt", "POSIX mode bits aren't Windows ACLs")
+    def test_loading_read_only_private_key_does_not_change_permissions(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "read_only_private.pem"
+            save_private_key(self.private_key, path)
+            path.chmod(0o400)
+
+            loaded = load_private_key(path)
+
+            self.assertEqual(path.stat().st_mode & 0o777, 0o400)
+            self.assertEqual(
+                public_key_bytes(loaded.public_key()),
+                public_key_bytes(self.public_key),
+            )
+
     def test_canonical_json_omits_only_the_signature(self) -> None:
         signed = sign_envelope(self.envelope, self.private_key)
         canonical = canonical_json(signed).decode("utf-8")

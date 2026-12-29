@@ -56,24 +56,34 @@ git pull
 
 ### 3. Підготувати ключі
 
-До запуску потрібно provision-увати ключі вручну (автоматичне створення пар і прив'язка ще не реалізовані):
+Згенеруйте окрему пару на кожному ноутбуці. Вихідні теки розташовані поза репозиторієм:
 
-- Приватний ключ учня у PEM та закріплений публічний ключ учителя у форматі 32 raw-байтів Ed25519.
-- Приватний ключ учителя у PEM та каталог публічних ключів учнів. Файл кожного учня має назву
-  `<device_uuid>.pub` і містить 32 raw-байти Ed25519. UUID має збігатися з `--device-uuid`.
+```powershell
+# На ноутбуці вчителя
+$teacherKeyDir = "$env:LOCALAPPDATA\ClassGuard\keys\teacher"
+$agentPublicDir = "$env:LOCALAPPDATA\ClassGuard\keys\agents"
+python -m classguard.core.keygen teacher --output-dir "$teacherKeyDir"
+New-Item -ItemType Directory -Force "$agentPublicDir" | Out-Null
 
-Не кладіть приватні ключі в репозиторій. Обмеження щодо профільного зберігання під час розробки та майбутньої служби
-Windows описані в `docs/PROTOCOL.md`.
+# На ноутбуці учня; використайте цей UUID і під час запуску агента
+$deviceId = "2c9198dd-3c72-4fb9-93cf-663b385ed7e4"
+$agentKeyDir = "$env:LOCALAPPDATA\ClassGuard\keys\agent"
+python -m classguard.core.keygen agent --output-dir "$agentKeyDir" --device-uuid $deviceId
+```
+
+Скопіюйте лише `teacher_public.raw` з учителя до теки агента як
+`$agentKeyDir\teacher_public.raw`, а `<device_uuid>.pub` з агента до теки вчителя
+`$agentPublicDir\<device_uuid>.pub`. **Приватні PEM-файли не копіюйте.** Генератор не перезаписує наявні файли.
+Обмеження щодо профільного зберігання під час розробки та майбутньої служби Windows описані в `docs/PROTOCOL.md`.
 
 ### 4. Ноутбук «учень» (запустити першим)
 
 Замініть шляхи на свої provision-овані файли та використайте той самий UUID, для якого вчитель має `<device_uuid>.pub`:
 
 ```powershell
-$deviceId = "2c9198dd-3c72-4fb9-93cf-663b385ed7e4"
 python -m classguard.agent.client --teacher-id t1 --device-uuid $deviceId `
-  --private-key .\keys\agent_private.pem `
-  --teacher-public-key .\keys\teacher_public.raw
+  --private-key "$agentKeyDir\agent_private.pem" `
+  --teacher-public-key "$agentKeyDir\teacher_public.raw"
 ```
 
 Якщо `--device-uuid` не вказати, агент зберігає UUID у каталозі даних користувача й перевикористовує після перезапуску.
@@ -83,8 +93,8 @@ python -m classguard.agent.client --teacher-id t1 --device-uuid $deviceId `
 
 ```powershell
 python -m classguard.teacher.server --teacher-id t1 --ws-port 8765 `
-  --private-key .\keys\teacher_private.pem `
-  --agent-public-keys-dir .\keys\agents
+  --private-key "$teacherKeyDir\teacher_private.pem" `
+  --agent-public-keys-dir "$agentPublicDir"
 ```
 
 Сервер учителя одночасно надсилає UDP-маяки й приймає WebSocket-з'єднання. Якщо Windows запитає про брандмауер,

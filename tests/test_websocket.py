@@ -25,7 +25,6 @@ from classguard.core.crypto import (
 from classguard.core.protocol import make_envelope
 from classguard.teacher.server import TeacherServer
 
-
 TEACHER_ID = "teacher-1"
 DEVICE_UUID = "2c9198dd-3c72-4fb9-93cf-663b385ed7e4"
 
@@ -351,6 +350,7 @@ class AgentClientTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_connect_disables_environment_proxy_discovery(self) -> None:
         client = self._client()
+        client._retry_index = 3
         teacher = DiscoveredTeacher(TEACHER_ID, "127.0.0.1", 8765, 1)
         server_nonce = secrets.token_hex(32)
         teacher_private_key = self.teacher_private_key
@@ -404,6 +404,7 @@ class AgentClientTests(unittest.IsolatedAsyncioTestCase):
                 f"{client_nonce}:{server_nonce}".encode("utf-8"),
             ).hexdigest(),
         )
+        self.assertEqual(client._retry_index, 3)
 
     async def test_foreign_teacher_key_is_rejected(self) -> None:
         client = self._client()
@@ -488,8 +489,43 @@ class AgentClientTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.Future()
 
         client = self._client()
+        client._retry_index = 3
         teacher = DiscoveredTeacher(TEACHER_ID, "127.0.0.1", 8765, 1)
         session = AuthenticatedConnection(NoAckConnection(), "test-conn")
         with patch("classguard.agent.client.HEARTBEAT_ACK_TIMEOUT_SECONDS", 0.02):
             with self.assertRaisesRegex(TimeoutError, "No HEARTBEAT_ACK"):
                 await client._heartbeat_session(session, teacher)
+        self.assertEqual(client._retry_index, 3)
+
+    async def test_first_valid_heartbeat_ack_resets_reconnect_backoff(self) -> None:
+        client = self._client()
+        client._retry_index = 4
+        teacher = DiscoveredTeacher(TEACHER_ID, "127.0.0.1", 8765, 1)
+        conn_id = "test-conn"
+
+        class AckConnection:
+            async def send(self, message: str) -> None:
+                return None
+
+            async def recv(self) -> str:
+                return _signed_message(
+                    self_teacher_key,
+                    "HEARTBEAT_ACK",
+                    TEACHER_ID,
+                    DEVICE_UUID,
+                    {"server_ts": 1, "policy_ver": "dev"},
+                    conn_id=conn_id,
+                    seq=1,
+                )
+
+        self_teacher_key = self.teacher_private_key
+        session = AuthenticatedConnection(AckConnection(), conn_id)
+        with patch(
+                "classguard.agent.client.asyncio.sleep",
+                new=AsyncMock(side_effect=asyncio.CancelledError),
+        ):
+            with self.assertRaises(asyncio.CancelledError):
+                await client._heartbeat_session(session, teacher)
+
+        self.assertEqual(client._retry_index, 0)
+        self.assertTrue(session.heartbeat_acknowledged)

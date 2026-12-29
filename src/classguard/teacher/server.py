@@ -24,7 +24,12 @@ from classguard.core.crypto import (
     sign_envelope,
     verify_envelope,
 )
-from classguard.core.protocol import PROTOCOL_FORMAT_VERSION, make_envelope
+from classguard.core.protocol import (
+    _is_handshake_envelope,
+    _is_nonce,
+    _is_session_envelope,
+    make_envelope,
+)
 from classguard.teacher.beacon import (
     DEFAULT_BROADCAST_ADDRESS,
     BeaconBroadcaster,
@@ -34,72 +39,6 @@ logger = logging.getLogger(__name__)
 
 HEARTBEAT_TIMEOUT_SECONDS = 15.0
 HELLO_TIMEOUT_SECONDS = 10.0
-
-
-def _is_nonce(value: object) -> bool:
-    if not isinstance(value, str) or len(value) != 64:
-        return False
-    try:
-        return len(bytes.fromhex(value)) == 32
-    except ValueError:
-        return False
-
-
-def _is_handshake_envelope(
-    envelope: dict,
-    *,
-    message_type: str,
-    sender: str,
-    recipient: str,
-) -> bool:
-    timestamp = envelope.get("ts")
-    return (
-        envelope.get("v") == PROTOCOL_FORMAT_VERSION
-        and envelope.get("type") == message_type
-        and isinstance(envelope.get("msg_id"), str)
-        and bool(envelope["msg_id"])
-        and isinstance(timestamp, int)
-        and not isinstance(timestamp, bool)
-        and isinstance(envelope.get("nonce"), str)
-        and bool(envelope["nonce"])
-        and envelope.get("from") == sender
-        and envelope.get("to") == recipient
-        and isinstance(envelope.get("auth"), dict)
-        and isinstance(envelope.get("payload"), dict)
-        and "conn_id" not in envelope
-        and "seq" not in envelope
-    )
-
-
-def _is_session_envelope(
-    envelope: dict,
-    *,
-    message_type: str,
-    sender: str,
-    recipient: str,
-    conn_id: str,
-    seq: int,
-) -> bool:
-    timestamp = envelope.get("ts")
-    actual_seq = envelope.get("seq")
-    return (
-        envelope.get("v") == PROTOCOL_FORMAT_VERSION
-        and envelope.get("type") == message_type
-        and isinstance(envelope.get("msg_id"), str)
-        and bool(envelope["msg_id"])
-        and isinstance(timestamp, int)
-        and not isinstance(timestamp, bool)
-        and isinstance(envelope.get("nonce"), str)
-        and bool(envelope["nonce"])
-        and envelope.get("from") == sender
-        and envelope.get("to") == recipient
-        and isinstance(envelope.get("auth"), dict)
-        and isinstance(envelope.get("payload"), dict)
-        and envelope.get("conn_id") == conn_id
-        and isinstance(actual_seq, int)
-        and not isinstance(actual_seq, bool)
-        and actual_seq == seq
-    )
 
 
 @dataclass
