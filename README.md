@@ -66,7 +66,8 @@ python -m classguard.core.keygen teacher --output-dir "$teacherKeyDir"
 New-Item -ItemType Directory -Force "$agentPublicDir" | Out-Null
 
 # На ноутбуці учня; використайте цей UUID і під час запуску агента
-$deviceId = "2c9198dd-3c72-4fb9-93cf-663b385ed7e4"
+$deviceId = [guid]::NewGuid().ToString()
+$deviceId
 $agentKeyDir = "$env:LOCALAPPDATA\ClassGuard\keys\agent"
 python -m classguard.core.keygen agent --output-dir "$agentKeyDir" --device-uuid $deviceId
 ```
@@ -74,6 +75,18 @@ python -m classguard.core.keygen agent --output-dir "$agentKeyDir" --device-uuid
 Скопіюйте лише `teacher_public.raw` з учителя до теки агента як
 `$agentKeyDir\teacher_public.raw`, а `<device_uuid>.pub` з агента до теки вчителя
 `$agentPublicDir\<device_uuid>.pub`. **Приватні PEM-файли не копіюйте.** Генератор не перезаписує наявні файли.
+На кожному учнівському ноутбуці створюйте окремий UUID і запишіть його. Якщо хочете запускати агента без
+`--device-uuid`, замініть рядок `[guid]::NewGuid().ToString()` до запуску генератора на:
+
+```powershell
+$deviceId = (python -c "from classguard.agent.client import load_or_create_device_uuid; print(load_or_create_device_uuid())").Trim()
+```
+
+Це створює або читає UUID у `%LOCALAPPDATA%\ClassGuard\device_uuid`; передайте його генератору через `--device-uuid`,
+а під час запуску агента опустіть цей параметр. У новому вікні PowerShell змінні `$deviceId` і `$agentKeyDir`
+зникають: задайте їх знову. Для явного UUID введіть записане значення; для збереженого прочитайте його командою
+`$deviceId = (Get-Content "$env:LOCALAPPDATA\ClassGuard\device_uuid").Trim()`. Шлях до теки задайте знову:
+`$agentKeyDir = "$env:LOCALAPPDATA\ClassGuard\keys\agent"`.
 Обмеження щодо профільного зберігання під час розробки та майбутньої служби Windows описані в `docs/PROTOCOL.md`.
 
 ### 4. Ноутбук «учень» (запустити першим)
@@ -81,17 +94,23 @@ python -m classguard.core.keygen agent --output-dir "$agentKeyDir" --device-uuid
 Замініть шляхи на свої provision-овані файли та використайте той самий UUID, для якого вчитель має `<device_uuid>.pub`:
 
 ```powershell
+$deviceId = Read-Host "Введіть записаний UUID"
+$agentKeyDir = "$env:LOCALAPPDATA\ClassGuard\keys\agent"
 python -m classguard.agent.client --teacher-id t1 --device-uuid $deviceId `
   --private-key "$agentKeyDir\agent_private.pem" `
   --teacher-public-key "$agentKeyDir\teacher_public.raw"
 ```
 
-Якщо `--device-uuid` не вказати, агент зберігає UUID у каталозі даних користувача й перевикористовує після перезапуску.
+Для варіанта зі збереженим UUID замініть `Read-Host` на команду читання з файлу й приберіть `--device-uuid $deviceId`
+із команди запуску агента. Якщо `--device-uuid` не вказати, агент зберігає UUID у каталозі даних користувача й
+перевикористовує після перезапуску.
 Якщо `--teacher-id` не вказати, агент закріпиться за першим знайденим учителем.
 
 ### 5. Ноутбук «вчитель»
 
 ```powershell
+$teacherKeyDir = "$env:LOCALAPPDATA\ClassGuard\keys\teacher"
+$agentPublicDir = "$env:LOCALAPPDATA\ClassGuard\keys\agents"
 python -m classguard.teacher.server --teacher-id t1 --ws-port 8765 `
   --private-key "$teacherKeyDir\teacher_private.pem" `
   --agent-public-keys-dir "$agentPublicDir"
