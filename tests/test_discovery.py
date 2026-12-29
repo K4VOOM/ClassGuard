@@ -8,6 +8,7 @@ from classguard.core.discovery import (
 from classguard.core.protocol import (
     DISCOVERY_BEACON_TYPE,
     PROTOCOL_FORMAT_VERSION,
+    make_envelope,
 )
 
 
@@ -24,6 +25,7 @@ class DiscoveryTests(unittest.TestCase):
 
         self.assertEqual(envelope["v"], PROTOCOL_FORMAT_VERSION)
         self.assertEqual(envelope["type"], DISCOVERY_BEACON_TYPE)
+        self.assertIsInstance(envelope["ts"], int)
         self.assertEqual(envelope["from"], "teacher-1")
         self.assertEqual(envelope["to"], "*")
         self.assertIsNone(envelope["auth"])
@@ -63,6 +65,42 @@ class DiscoveryTests(unittest.TestCase):
                 beacon = parse_discovery_beacon(packet, "127.0.0.1")
                 self.assertIsNotNone(beacon)
                 self.assertEqual(beacon["ws_port"], port)
+
+    def test_make_envelope_adds_timestamp_and_optional_connection_fields(self) -> None:
+        base = {
+            "message_type": "HELLO",
+            "msg_id": "message-1",
+            "nonce": "nonce-1",
+            "sender": "agent-1",
+            "recipient": "teacher-1",
+            "payload": {},
+        }
+
+        handshake = make_envelope(**base, ts=123)
+        session_message = make_envelope(
+            **base,
+            ts=123,
+            conn_id="connection-1",
+            seq=1,
+        )
+
+        self.assertEqual(handshake["ts"], 123)
+        self.assertNotIn("conn_id", handshake)
+        self.assertNotIn("seq", handshake)
+        self.assertEqual(session_message["conn_id"], "connection-1")
+        self.assertEqual(session_message["seq"], 1)
+
+    def test_make_envelope_requires_connection_fields_together(self) -> None:
+        with self.assertRaises(ValueError):
+            make_envelope(
+                message_type="HEARTBEAT",
+                msg_id="message-1",
+                nonce="nonce-1",
+                sender="agent-1",
+                recipient="teacher-1",
+                payload={},
+                conn_id="connection-1",
+            )
 
     def test_parse_rejects_invalid_utf8_json_and_non_objects(self) -> None:
         invalid_packets = (

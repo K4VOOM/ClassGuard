@@ -1,5 +1,7 @@
 import hashlib
 import json
+import os
+from pathlib import Path
 from typing import Any
 
 from cryptography.exceptions import InvalidSignature
@@ -23,11 +25,34 @@ def serialize_private_key(private_key: Ed25519PrivateKey) -> bytes:
     )
 
 
-def load_private_key(private_key_data: bytes) -> Ed25519PrivateKey:
+def deserialize_private_key(private_key_data: bytes) -> Ed25519PrivateKey:
     key = serialization.load_pem_private_key(private_key_data, password=None)
     if not isinstance(key, Ed25519PrivateKey):
         raise ValueError("Private key is not Ed25519")
     return key
+
+
+def save_private_key(private_key: Ed25519PrivateKey, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    file_descriptor = os.open(
+        path,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+        0o600,
+    )
+    try:
+        with os.fdopen(file_descriptor, "wb") as key_file:
+            key_file.write(serialize_private_key(private_key))
+        if os.name != "nt":
+            os.chmod(path, 0o600)
+    except OSError:
+        path.unlink(missing_ok=True)
+        raise
+
+
+def load_private_key(path: Path) -> Ed25519PrivateKey:
+    if os.name != "nt":
+        os.chmod(path, 0o600)
+    return deserialize_private_key(path.read_bytes())
 
 
 def public_key_bytes(public_key: Ed25519PublicKey) -> bytes:

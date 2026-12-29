@@ -1,12 +1,17 @@
+import os
+import tempfile
 import unittest
+from pathlib import Path
 
 from classguard.core.crypto import (
     canonical_json,
+    deserialize_private_key,
     generate_key_pair,
     key_id,
     load_private_key,
     load_public_key,
     public_key_bytes,
+    save_private_key,
     serialize_private_key,
     sign_envelope,
     verify_envelope,
@@ -61,11 +66,41 @@ class CryptoTests(unittest.TestCase):
         )
 
     def test_private_and_public_keys_round_trip(self) -> None:
-        private_key = load_private_key(serialize_private_key(self.private_key))
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "keys" / "agent_ed25519_private.pem"
+            save_private_key(self.private_key, path)
+            private_key = load_private_key(path)
+            if os.name != "nt":
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+
         public_key = load_public_key(public_key_bytes(self.public_key))
         signed = sign_envelope(self.envelope, private_key)
 
         self.assertTrue(verify_envelope(signed, public_key))
+        restored_key = deserialize_private_key(serialize_private_key(private_key))
+        self.assertEqual(
+            public_key_bytes(restored_key.public_key()),
+            public_key_bytes(private_key.public_key()),
+        )
+
+    def test_saving_existing_private_key_does_not_overwrite_it(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "teacher_ed25519_private.pem"
+            save_private_key(self.private_key, path)
+            original_data = path.read_bytes()
+            foreign_private_key, _ = generate_key_pair()
+
+            with self.assertRaises(FileExistsError):
+                save_private_key(foreign_private_key, path)
+
+            self.assertEqual(path.read_bytes(), original_data)
+            loaded = load_private_key(path)
+            self.assertTrue(
+                verify_envelope(
+                    sign_envelope(self.envelope, loaded),
+                    self.public_key,
+                ),
+            )
 
     def test_canonical_json_omits_only_the_signature(self) -> None:
         signed = sign_envelope(self.envelope, self.private_key)
