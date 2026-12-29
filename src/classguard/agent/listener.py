@@ -1,8 +1,8 @@
 import argparse
+import asyncio
 import logging
 import math
 import socket
-import threading
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -13,7 +13,7 @@ from classguard.core.protocol import DISCOVERY_PORT
 logger = logging.getLogger(__name__)
 
 TEACHER_TIMEOUT_SECONDS = 15.0
-RECEIVE_TIMEOUT_SECONDS = 1.0
+EXPIRATION_INTERVAL_SECONDS = 1.0
 
 
 @dataclass(frozen=True)
@@ -24,13 +24,26 @@ class DiscoveredTeacher:
     last_seen: float
 
 
+class DiscoveryProtocol(asyncio.DatagramProtocol):
+    def __init__(self, listener: "TeacherListener") -> None:
+        self.listener = listener
+
+    def datagram_received(self, data: bytes, address: tuple[str, int]) -> None:
+        beacon = parse_discovery_beacon(data, address[0])
+        if beacon is None:
+            return
+
+        updated_teacher = self.listener._remember_teacher(beacon, time.monotonic())
+        if updated_teacher is not None:
+            self.listener.updates.put_nowait(updated_teacher)
+
+
 class TeacherListener:
     def __init__(
         self,
         *,
         bind_host: str = "0.0.0.0",
         teacher_timeout: float = TEACHER_TIMEOUT_SECONDS,
-        receive_timeout: float = RECEIVE_TIMEOUT_SECONDS,
     ) -> None:
         if (
                 isinstance(teacher_timeout, bool)
@@ -39,51 +52,22 @@ class TeacherListener:
                 or teacher_timeout <= 0
         ):
             raise ValueError("teacher_timeout must be positive")
-        if (
-                isinstance(receive_timeout, bool)
-                or not isinstance(receive_timeout, (int, float))
-                or not math.isfinite(receive_timeout)
-                or receive_timeout <= 0
-        ):
-            raise ValueError("receive_timeout must be positive")
 
         self.bind_host = bind_host
         self.teacher_timeout = teacher_timeout
-        self.receive_timeout = receive_timeout
         self.teachers: dict[str, DiscoveredTeacher] = {}
+        self.updates: asyncio.Queue[DiscoveredTeacher] = asyncio.Queue()
 
-    def run(self, stop_event: threading.Event) -> None:
+    async def run(self) -> None:
+        loop = asyncio.get_running_loop()
         reported_socket_error = False
-
-        while not stop_event.is_set():
-            self._expire_teachers(time.monotonic())
+        while True:
             try:
-                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp_socket:
-                    udp_socket.bind((self.bind_host, DISCOVERY_PORT))
-                    udp_socket.settimeout(self.receive_timeout)
-                    logger.info(
-                        "Слухаю маяки на %s:%d",
-                        self.bind_host,
-                        DISCOVERY_PORT,
-                    )
-
-                    while not stop_event.is_set():
-                        self._expire_teachers(time.monotonic())
-
-                        try:
-                            packet, address = udp_socket.recvfrom(65535)
-                        except socket.timeout:
-                            continue
-
-                        reported_socket_error = False
-                        now = time.monotonic()
-                        self._expire_teachers(now)
-
-                        beacon = parse_discovery_beacon(packet, address[0])
-                        if beacon is None:
-                            continue
-
-                        self._remember_teacher(beacon, now)
+                transport, _ = await loop.create_datagram_endpoint(
+                    lambda: DiscoveryProtocol(self),
+                    local_addr=(self.bind_host, DISCOVERY_PORT),
+                    family=socket.AF_INET,
+                )
             except OSError:
                 if not reported_socket_error:
                     logger.warning(
@@ -91,9 +75,37 @@ class TeacherListener:
                         exc_info=True,
                     )
                     reported_socket_error = True
-                stop_event.wait(self.receive_timeout)
+                await asyncio.sleep(EXPIRATION_INTERVAL_SECONDS)
+            else:
+                break
 
-    def _remember_teacher(self, beacon: dict, now: float) -> None:
+        logger.info(
+            "Слухаю маяки на %s:%d",
+            self.bind_host,
+            DISCOVERY_PORT,
+        )
+        expiration_task = asyncio.create_task(self._expire_loop())
+        try:
+            await asyncio.Future()
+        finally:
+            expiration_task.cancel()
+            try:
+                await expiration_task
+            except asyncio.CancelledError:
+                pass
+            finally:
+                transport.close()
+
+    async def _expire_loop(self) -> None:
+        while True:
+            await asyncio.sleep(EXPIRATION_INTERVAL_SECONDS)
+            self._expire_teachers(time.monotonic())
+
+    def _remember_teacher(
+        self,
+        beacon: dict,
+        now: float,
+    ) -> DiscoveredTeacher | None:
         teacher_id = beacon["teacher_id"]
         teacher = DiscoveredTeacher(
             teacher_id=teacher_id,
@@ -111,6 +123,7 @@ class TeacherListener:
                 teacher.ip,
                 teacher.ws_port,
             )
+            return teacher
         elif (previous.ip, previous.ws_port) != (teacher.ip, teacher.ws_port):
             logger.info(
                 "Адреса вчителя %s змінилася: було %s:%d, стало %s:%d",
@@ -120,6 +133,9 @@ class TeacherListener:
                 teacher.ip,
                 teacher.ws_port,
             )
+            return teacher
+
+        return None
 
     def _expire_teachers(self, now: float) -> None:
         expired_ids = [
@@ -142,11 +158,6 @@ def main(argv: Sequence[str] | None = None) -> None:
         type=float,
         default=TEACHER_TIMEOUT_SECONDS,
     )
-    parser.add_argument(
-        "--receive-timeout",
-        type=float,
-        default=RECEIVE_TIMEOUT_SECONDS,
-    )
     args = parser.parse_args(argv)
 
     logging.basicConfig(
@@ -157,16 +168,13 @@ def main(argv: Sequence[str] | None = None) -> None:
         listener = TeacherListener(
             bind_host=args.bind_host,
             teacher_timeout=args.teacher_timeout,
-            receive_timeout=args.receive_timeout,
         )
     except ValueError as exc:
         parser.error(str(exc))
 
-    stop_event = threading.Event()
     try:
-        listener.run(stop_event)
+        asyncio.run(listener.run())
     except KeyboardInterrupt:
-        stop_event.set()
         logger.info("Зупинив пошук маяків")
 
 

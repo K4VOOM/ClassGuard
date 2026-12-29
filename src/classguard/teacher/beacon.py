@@ -1,9 +1,10 @@
 import argparse
+import asyncio
 import logging
 import math
 import secrets
 import socket
-import threading
+import time
 from collections.abc import Sequence
 
 from classguard.core.discovery import pack_discovery_beacon
@@ -12,7 +13,25 @@ from classguard.core.protocol import DISCOVERY_PORT
 logger = logging.getLogger(__name__)
 
 BEACON_INTERVAL_SECONDS = 2.0
+ERROR_LOG_INTERVAL_SECONDS = 30.0
 DEFAULT_BROADCAST_ADDRESS = "255.255.255.255"
+
+
+class BeaconProtocol(asyncio.DatagramProtocol):
+    def __init__(self) -> None:
+        self._last_error_reported_at: float | None = None
+
+    def error_received(self, exc: Exception) -> None:
+        self.report_error(exc)
+
+    def report_error(self, exc: Exception) -> None:
+        now = time.monotonic()
+        if (
+                self._last_error_reported_at is None
+                or now - self._last_error_reported_at >= ERROR_LOG_INTERVAL_SECONDS
+        ):
+            logger.warning("Could not send teacher discovery beacon: %s", exc)
+            self._last_error_reported_at = now
 
 
 class BeaconBroadcaster:
@@ -47,38 +66,35 @@ class BeaconBroadcaster:
         self.interval = interval
         self.broadcast_address = broadcast_address
 
-    def run(self, stop_event: threading.Event) -> None:
+    async def run(self) -> None:
+        loop = asyncio.get_running_loop()
+        transport, protocol = await loop.create_datagram_endpoint(
+            BeaconProtocol,
+            local_addr=("0.0.0.0", 0),
+            family=socket.AF_INET,
+            allow_broadcast=True,
+        )
         destination = (self.broadcast_address, DISCOVERY_PORT)
-        reported_send_error = False
-
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp_socket:
-            udp_socket.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        try:
             logger.info(
                 "Надсилаю маяки вчителя %s на %s:%d",
                 self.teacher_id,
                 self.broadcast_address,
                 DISCOVERY_PORT,
             )
-
-            while not stop_event.is_set():
+            while True:
                 packet = pack_discovery_beacon(
                     teacher_id=self.teacher_id,
                     ws_port=self.ws_port,
                     nonce=secrets.token_hex(16),
                 )
                 try:
-                    udp_socket.sendto(packet, destination)
-                except OSError:
-                    if not reported_send_error:
-                        logger.warning(
-                            "Could not send teacher discovery beacon; retrying",
-                            exc_info=True,
-                        )
-                        reported_send_error = True
-                else:
-                    reported_send_error = False
-
-                stop_event.wait(self.interval)
+                    transport.sendto(packet, destination)
+                except OSError as exc:
+                    protocol.report_error(exc)
+                await asyncio.sleep(self.interval)
+        finally:
+            transport.close()
 
 
 def main(argv: Sequence[str] | None = None) -> None:
@@ -104,11 +120,9 @@ def main(argv: Sequence[str] | None = None) -> None:
     except ValueError as exc:
         parser.error(str(exc))
 
-    stop_event = threading.Event()
     try:
-        broadcaster.run(stop_event)
+        asyncio.run(broadcaster.run())
     except KeyboardInterrupt:
-        stop_event.set()
         logger.info("Зупинив надсилання маяків")
 
 

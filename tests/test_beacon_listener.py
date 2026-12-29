@@ -1,8 +1,10 @@
 import unittest
 from unittest.mock import patch
 
-from classguard.agent.listener import TeacherListener
-from classguard.teacher.beacon import BeaconBroadcaster
+from classguard.agent.listener import DiscoveryProtocol, TeacherListener
+from classguard.core.discovery import pack_discovery_beacon
+from classguard.core.protocol import DISCOVERY_PORT
+from classguard.teacher.beacon import BeaconBroadcaster, BeaconProtocol
 
 
 class BeaconBroadcasterTests(unittest.TestCase):
@@ -25,6 +27,21 @@ class BeaconBroadcasterTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     BeaconBroadcaster("teacher-1", 8765, interval=interval)
 
+    def test_error_received_logs_at_most_once_per_30_seconds(self) -> None:
+        protocol = BeaconProtocol()
+        with (
+            patch(
+                "classguard.teacher.beacon.time.monotonic",
+                side_effect=(100.0, 110.0, 130.0),
+            ),
+            patch("classguard.teacher.beacon.logger.warning") as log_warning,
+        ):
+            protocol.error_received(OSError("network unavailable"))
+            protocol.error_received(OSError("network unavailable"))
+            protocol.error_received(OSError("network unavailable"))
+
+        self.assertEqual(log_warning.call_count, 2)
+
 
 class TeacherListenerTests(unittest.TestCase):
     def test_logs_teacher_endpoint_changes_once_per_change(self) -> None:
@@ -39,12 +56,16 @@ class TeacherListenerTests(unittest.TestCase):
         changed_ip = {**changed_port, "ip": "192.168.1.11"}
 
         with patch("classguard.agent.listener.logger.info") as log_info:
-            listener._remember_teacher(first, 1.0)
-            listener._remember_teacher(same_endpoint, 2.0)
-            listener._remember_teacher(changed_port, 3.0)
-            listener._remember_teacher(changed_ip, 4.0)
+            new_teacher = listener._remember_teacher(first, 1.0)
+            unchanged_teacher = listener._remember_teacher(same_endpoint, 2.0)
+            changed_port_teacher = listener._remember_teacher(changed_port, 3.0)
+            changed_ip_teacher = listener._remember_teacher(changed_ip, 4.0)
 
         self.assertEqual(log_info.call_count, 3)
+        self.assertIsNotNone(new_teacher)
+        self.assertIsNone(unchanged_teacher)
+        self.assertIsNotNone(changed_port_teacher)
+        self.assertIsNotNone(changed_ip_teacher)
         self.assertEqual(listener.teachers["teacher-1"].ip, "192.168.1.11")
         self.assertEqual(listener.teachers["teacher-1"].ws_port, 8766)
 
@@ -53,8 +74,27 @@ class TeacherListenerTests(unittest.TestCase):
             with self.subTest(timeout=timeout):
                 with self.assertRaises(ValueError):
                     TeacherListener(teacher_timeout=timeout)
-                with self.assertRaises(ValueError):
-                    TeacherListener(receive_timeout=timeout)
+
+    def test_datagram_protocol_queues_only_new_or_changed_addresses(self) -> None:
+        listener = TeacherListener()
+        protocol = DiscoveryProtocol(listener)
+
+        def receive(ip: str, port: int) -> None:
+            packet = pack_discovery_beacon("teacher-1", port, "nonce")
+            protocol.datagram_received(packet, (ip, DISCOVERY_PORT))
+
+        receive("192.168.1.10", 8765)
+        first_update = listener.updates.get_nowait()
+        self.assertEqual(first_update.ip, "192.168.1.10")
+        self.assertEqual(first_update.ws_port, 8765)
+
+        receive("192.168.1.10", 8765)
+        self.assertTrue(listener.updates.empty())
+
+        receive("192.168.1.11", 8765)
+        changed_update = listener.updates.get_nowait()
+        self.assertEqual(changed_update.ip, "192.168.1.11")
+        self.assertEqual(changed_update.ws_port, 8765)
 
 
 if __name__ == "__main__":
