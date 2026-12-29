@@ -1,3 +1,4 @@
+import asyncio
 import unittest
 from unittest.mock import patch
 
@@ -76,25 +77,56 @@ class TeacherListenerTests(unittest.TestCase):
                     TeacherListener(teacher_timeout=timeout)
 
     def test_datagram_protocol_queues_only_new_or_changed_addresses(self) -> None:
-        listener = TeacherListener()
-        protocol = DiscoveryProtocol(listener)
+        async def check_updates() -> None:
+            listener = TeacherListener()
+            protocol = DiscoveryProtocol(
+                listener,
+                asyncio.get_running_loop().create_future(),
+            )
 
-        def receive(ip: str, port: int) -> None:
-            packet = pack_discovery_beacon("teacher-1", port, "nonce")
-            protocol.datagram_received(packet, (ip, DISCOVERY_PORT))
+            def receive(ip: str, port: int) -> None:
+                packet = pack_discovery_beacon("teacher-1", port, "nonce")
+                protocol.datagram_received(packet, (ip, DISCOVERY_PORT))
 
-        receive("192.168.1.10", 8765)
-        first_update = listener.updates.get_nowait()
-        self.assertEqual(first_update.ip, "192.168.1.10")
-        self.assertEqual(first_update.ws_port, 8765)
+            receive("192.168.1.10", 8765)
+            first_update = listener.updates.get_nowait()
+            self.assertEqual(first_update.ip, "192.168.1.10")
+            self.assertEqual(first_update.ws_port, 8765)
 
-        receive("192.168.1.10", 8765)
-        self.assertTrue(listener.updates.empty())
+            receive("192.168.1.10", 8765)
+            self.assertTrue(listener.updates.empty())
 
-        receive("192.168.1.11", 8765)
-        changed_update = listener.updates.get_nowait()
-        self.assertEqual(changed_update.ip, "192.168.1.11")
-        self.assertEqual(changed_update.ws_port, 8765)
+            receive("192.168.1.11", 8765)
+            changed_update = listener.updates.get_nowait()
+            self.assertEqual(changed_update.ip, "192.168.1.11")
+            self.assertEqual(changed_update.ws_port, 8765)
+
+        asyncio.run(check_updates())
+
+    def test_protocol_errors_are_logged(self) -> None:
+        async def check_error_callback() -> None:
+            closed = asyncio.get_running_loop().create_future()
+            protocol = DiscoveryProtocol(TeacherListener(), closed)
+            with patch("classguard.agent.listener.logger.warning") as log_warning:
+                protocol.error_received(OSError("receive failed"))
+            log_warning.assert_called_once()
+
+        asyncio.run(check_error_callback())
+
+    def test_unexpected_connection_loss_is_logged_and_ends_run(self) -> None:
+        async def check_connection_lost() -> None:
+            closed = asyncio.get_running_loop().create_future()
+            protocol = DiscoveryProtocol(TeacherListener(), closed)
+            with patch("classguard.agent.listener.logger.error") as log_error:
+                protocol.connection_lost(None)
+                log_error.assert_called_once()
+            with self.assertRaisesRegex(
+                    RuntimeError,
+                    "UDP discovery transport closed unexpectedly",
+            ):
+                await closed
+
+        asyncio.run(check_connection_lost())
 
 
 if __name__ == "__main__":

@@ -25,8 +25,18 @@ class DiscoveredTeacher:
 
 
 class DiscoveryProtocol(asyncio.DatagramProtocol):
-    def __init__(self, listener: "TeacherListener") -> None:
+    def __init__(
+        self,
+        listener: "TeacherListener",
+        connection_closed: asyncio.Future[None],
+    ) -> None:
         self.listener = listener
+        self.connection_closed = connection_closed
+        self.transport: asyncio.BaseTransport | None = None
+        self._closing = False
+
+    def connection_made(self, transport: asyncio.BaseTransport) -> None:
+        self.transport = transport
 
     def datagram_received(self, data: bytes, address: tuple[str, int]) -> None:
         beacon = parse_discovery_beacon(data, address[0])
@@ -36,6 +46,26 @@ class DiscoveryProtocol(asyncio.DatagramProtocol):
         updated_teacher = self.listener._remember_teacher(beacon, time.monotonic())
         if updated_teacher is not None:
             self.listener.updates.put_nowait(updated_teacher)
+
+    def error_received(self, exc: Exception) -> None:
+        logger.warning("UDP discovery receive error: %s", exc)
+
+    def connection_lost(self, exc: Exception | None) -> None:
+        if self._closing:
+            return
+
+        if exc is None:
+            error = RuntimeError("UDP discovery transport closed unexpectedly")
+            logger.error("%s", error)
+        else:
+            error = exc
+            logger.error("UDP discovery transport lost: %s", exc)
+
+        if not self.connection_closed.done():
+            self.connection_closed.set_exception(error)
+
+    def mark_closing(self) -> None:
+        self._closing = True
 
 
 class TeacherListener:
@@ -62,9 +92,11 @@ class TeacherListener:
         loop = asyncio.get_running_loop()
         reported_socket_error = False
         while True:
+            connection_closed = loop.create_future()
+            protocol = DiscoveryProtocol(self, connection_closed)
             try:
                 transport, _ = await loop.create_datagram_endpoint(
-                    lambda: DiscoveryProtocol(self),
+                    lambda: protocol,
                     local_addr=(self.bind_host, DISCOVERY_PORT),
                     family=socket.AF_INET,
                 )
@@ -86,7 +118,7 @@ class TeacherListener:
         )
         expiration_task = asyncio.create_task(self._expire_loop())
         try:
-            await asyncio.Future()
+            await connection_closed
         finally:
             expiration_task.cancel()
             try:
@@ -94,6 +126,7 @@ class TeacherListener:
             except asyncio.CancelledError:
                 pass
             finally:
+                protocol.mark_closing()
                 transport.close()
 
     async def _expire_loop(self) -> None:
