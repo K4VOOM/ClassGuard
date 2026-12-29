@@ -1,12 +1,14 @@
 import asyncio
 import json
+import tempfile
 import unittest
-from unittest.mock import patch
-from uuid import uuid4
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
+from uuid import UUID, uuid4
 
 from websockets.asyncio.client import connect
 
-from classguard.agent.client import AgentClient
+from classguard.agent.client import AgentClient, load_or_create_device_uuid
 from classguard.agent.listener import DiscoveredTeacher
 from classguard.core.protocol import make_envelope
 from classguard.teacher.server import TeacherServer
@@ -164,9 +166,68 @@ class TeacherServerTests(unittest.IsolatedAsyncioTestCase):
 
 
 class AgentClientTests(unittest.IsolatedAsyncioTestCase):
-    async def test_newest_address_interrupts_reconnect_pause(self) -> None:
+    async def test_device_uuid_is_persisted_and_reused(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "device_uuid"
+
+            first = load_or_create_device_uuid(path)
+            second = load_or_create_device_uuid(path)
+
+            self.assertEqual(first, second)
+            self.assertEqual(str(UUID(first)), first)
+
+    async def test_connect_disables_environment_proxy_discovery(self) -> None:
         updates: asyncio.Queue[DiscoveredTeacher] = asyncio.Queue()
         client = AgentClient(updates, device_uuid="device-1", pc_id="PC_1")
+        teacher = DiscoveredTeacher("teacher-1", "127.0.0.1", 8765, 1)
+        connection = AsyncMock()
+        with patch(
+                "classguard.agent.client.connect",
+                new=AsyncMock(return_value=connection),
+        ) as connect_mock:
+            await client._open_connection(teacher)
+
+        self.assertIsNone(connect_mock.await_args.kwargs["proxy"])
+
+    async def test_other_teacher_beacons_are_ignored(self) -> None:
+        updates: asyncio.Queue[DiscoveredTeacher] = asyncio.Queue()
+        expected = DiscoveredTeacher("teacher-1", "192.168.1.1", 8765, 1)
+        client = AgentClient(
+            updates,
+            device_uuid="device-1",
+            pc_id="PC_1",
+            teacher_id="teacher-1",
+        )
+        updates.put_nowait(DiscoveredTeacher("neighbor", "192.168.1.2", 8765, 1))
+        updates.put_nowait(expected)
+        self.assertEqual(await client._latest_queued_teacher(), expected)
+
+        watcher = asyncio.create_task(client._watch_addresses())
+        try:
+            updates.put_nowait(
+                DiscoveredTeacher("neighbor", "192.168.1.3", 8765, 2),
+            )
+            updates.put_nowait(
+                DiscoveredTeacher("teacher-1", "192.168.1.4", 8765, 3),
+            )
+            updates.put_nowait(
+                DiscoveredTeacher("neighbor", "192.168.1.5", 8765, 4),
+            )
+
+            await asyncio.wait_for(client._address_changed.wait(), timeout=1)
+            self.assertEqual(client._teacher.ip, "192.168.1.4")
+        finally:
+            watcher.cancel()
+            await asyncio.gather(watcher, return_exceptions=True)
+
+    async def test_newest_address_interrupts_reconnect_pause(self) -> None:
+        updates: asyncio.Queue[DiscoveredTeacher] = asyncio.Queue()
+        client = AgentClient(
+            updates,
+            device_uuid="device-1",
+            pc_id="PC_1",
+            teacher_id="teacher-1",
+        )
         client._teacher = DiscoveredTeacher("teacher-1", "192.168.1.1", 8765, 1)
         watcher = asyncio.create_task(client._watch_addresses())
         retry = asyncio.create_task(client._wait_before_retry(30))

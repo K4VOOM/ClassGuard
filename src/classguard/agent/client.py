@@ -2,10 +2,13 @@ import argparse
 import asyncio
 import json
 import logging
+import os
 import secrets
 import socket
+import sys
 from collections.abc import Sequence
-from uuid import uuid4
+from pathlib import Path
+from uuid import UUID, uuid4
 
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import WebSocketException
@@ -22,6 +25,45 @@ RETRY_DELAYS_SECONDS = (2.0, 4.0, 8.0, 12.0, 16.0)
 ONGOING_RETRY_DELAY_SECONDS = 12.0
 
 
+def default_device_uuid_path() -> Path:
+    if os.name == "nt":
+        data_dir = Path(
+            os.environ.get(
+                "LOCALAPPDATA",
+                Path.home() / "AppData" / "Local",
+            ),
+        )
+        return data_dir / "ClassGuard" / "device_uuid"
+    if sys.platform == "darwin":
+        return (
+                Path.home()
+                / "Library"
+                / "Application Support"
+                / "ClassGuard"
+                / "device_uuid"
+        )
+
+    state_dir = os.environ.get("XDG_STATE_HOME")
+    base_dir = Path(state_dir) if state_dir else Path.home() / ".local" / "state"
+    return base_dir / "classguard" / "device_uuid"
+
+
+def load_or_create_device_uuid(path: Path | None = None) -> str:
+    uuid_path = path or default_device_uuid_path()
+    uuid_path.parent.mkdir(parents=True, exist_ok=True)
+
+    try:
+        with uuid_path.open("x", encoding="utf-8") as file:
+            device_uuid = str(uuid4())
+            file.write(f"{device_uuid}\n")
+            return device_uuid
+    except FileExistsError:
+        try:
+            return str(UUID(uuid_path.read_text(encoding="utf-8").strip()))
+        except ValueError as exc:
+            raise ValueError(f"Invalid device UUID in {uuid_path}") from exc
+
+
 class AgentClient:
     def __init__(
         self,
@@ -29,10 +71,12 @@ class AgentClient:
         *,
         device_uuid: str | None = None,
         pc_id: str | None = None,
+        teacher_id: str | None = None,
     ) -> None:
         self.updates = updates
-        self.device_uuid = device_uuid or str(uuid4())
+        self.device_uuid = device_uuid if device_uuid is not None else str(uuid4())
         self.pc_id = pc_id or socket.gethostname()
+        self.teacher_id = teacher_id
         self._teacher: DiscoveredTeacher | None = None
         self._address_changed = asyncio.Event()
 
@@ -89,27 +133,55 @@ class AgentClient:
             await asyncio.gather(address_watcher, return_exceptions=True)
 
     async def _latest_queued_teacher(self) -> DiscoveredTeacher:
-        teacher = await self.updates.get()
-        while not self.updates.empty():
-            teacher = self.updates.get_nowait()
-        return teacher
+        while True:
+            teacher = await self.updates.get()
+            if self.teacher_id is None:
+                self.teacher_id = teacher.teacher_id
+                return teacher
+            if teacher.teacher_id == self.teacher_id:
+                return teacher
+            logger.info(
+                "Ігнорую маяк учителя %s; закріплений учитель %s",
+                teacher.teacher_id,
+                self.teacher_id,
+            )
 
     async def _watch_addresses(self) -> None:
         while True:
             teacher = await self.updates.get()
+            latest_matching = teacher if teacher.teacher_id == self.teacher_id else None
+            if latest_matching is None:
+                logger.info(
+                    "Ігнорую маяк учителя %s; закріплений учитель %s",
+                    teacher.teacher_id,
+                    self.teacher_id,
+                )
             while not self.updates.empty():
-                teacher = self.updates.get_nowait()
+                queued_teacher = self.updates.get_nowait()
+                if queued_teacher.teacher_id == self.teacher_id:
+                    latest_matching = queued_teacher
+                else:
+                    logger.info(
+                        "Ігнорую маяк учителя %s; закріплений учитель %s",
+                        queued_teacher.teacher_id,
+                        self.teacher_id,
+                    )
 
-            if self._teacher is None or self._address_key(teacher) != self._address_key(
-                    self._teacher,
+            if latest_matching is None:
+                continue
+
+            if (
+                    self._teacher is None
+                    or self._address_key(latest_matching)
+                    != self._address_key(self._teacher)
             ):
-                self._teacher = teacher
+                self._teacher = latest_matching
                 self._address_changed.set()
                 logger.info(
                     "Нова адреса вчителя %s: %s:%d",
-                    teacher.teacher_id,
-                    teacher.ip,
-                    teacher.ws_port,
+                    latest_matching.teacher_id,
+                    latest_matching.ip,
+                    latest_matching.ws_port,
                 )
 
     async def _connect_or_address_change(
@@ -149,6 +221,7 @@ class AgentClient:
         connection = await connect(
             f"ws://{teacher.ip}:{teacher.ws_port}",
             open_timeout=CONNECT_TIMEOUT_SECONDS,
+            proxy=None,
         )
         hello = self._message(
             "HELLO",
@@ -270,14 +343,16 @@ class AgentClient:
 async def _run_agent(
     *,
     bind_host: str,
-    device_uuid: str | None,
+    device_uuid: str,
     pc_id: str | None,
+    teacher_id: str | None,
 ) -> None:
     listener = TeacherListener(bind_host=bind_host)
     client = AgentClient(
         listener.updates,
         device_uuid=device_uuid,
         pc_id=pc_id,
+        teacher_id=teacher_id,
     )
     async with asyncio.TaskGroup() as tasks:
         tasks.create_task(listener.run(), name="teacher-discovery-listener")
@@ -289,6 +364,11 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--bind-host", default="0.0.0.0")
     parser.add_argument("--device-uuid")
     parser.add_argument("--pc-id")
+    parser.add_argument(
+        "--teacher-id",
+        help="Only connect to this teacher; otherwise pin to the first discovered "
+             "teacher",
+    )
     args = parser.parse_args(argv)
 
     logging.basicConfig(
@@ -296,11 +376,21 @@ def main(argv: Sequence[str] | None = None) -> None:
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
     try:
+        device_uuid = (
+            str(UUID(args.device_uuid))
+            if args.device_uuid is not None
+            else load_or_create_device_uuid()
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
+
+    try:
         asyncio.run(
             _run_agent(
                 bind_host=args.bind_host,
-                device_uuid=args.device_uuid,
+                device_uuid=device_uuid,
                 pc_id=args.pc_id,
+                teacher_id=args.teacher_id,
             ),
         )
     except KeyboardInterrupt:
