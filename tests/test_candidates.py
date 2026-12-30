@@ -28,11 +28,26 @@ class CandidateStoreTests(unittest.TestCase):
         store.add_beacon(second, now=2)
         store.add_beacon(third, now=3)
 
-        candidates = store.ordered_candidates(now=3)
+        candidates = store.begin_round(now=3).candidates
         self.assertEqual(len(candidates), 2)
         self.assertEqual(
             {_key(item) for item in candidates},
             {_key(second), _key(third)},
+        )
+
+    def test_many_ports_from_one_ip_still_use_only_two_slots(self) -> None:
+        store = CandidateStore()
+
+        for index in range(1, 101):
+            store.add_beacon(
+                _teacher(index, ip="192.0.2.50"),
+                now=index,
+            )
+
+        self.assertEqual(len(store), 2)
+        self.assertEqual(
+            {candidate.ip for candidate in store.begin_round(now=100).candidates},
+            {"192.0.2.50"},
         )
 
     def test_total_candidate_limit_is_eight(self) -> None:
@@ -42,7 +57,7 @@ class CandidateStoreTests(unittest.TestCase):
         for index, teacher in enumerate(teachers, start=1):
             store.add_beacon(teacher, now=index)
 
-        candidates = store.ordered_candidates(now=100)
+        candidates = store.begin_round(now=100).candidates
         self.assertEqual(len(candidates), 8)
         self.assertEqual(
             {_key(candidate) for candidate in candidates},
@@ -61,18 +76,15 @@ class CandidateStoreTests(unittest.TestCase):
         store.add_beacon(newcomer, now=10)
 
         self.assertEqual(len(store), 8)
-        self.assertIn(
-            _key(successful),
-            {_key(item) for item in store.ordered_candidates(10)},
-        )
+        candidate_round = store.begin_round(10)
+        self.assertEqual(_key(candidate_round.preferred), _key(successful))
 
         removed = store.expire(now=100)
 
         self.assertEqual(len(removed), 7)
-        self.assertEqual(
-            tuple(map(_key, store.ordered_candidates(now=100))),
-            (_key(successful),),
-        )
+        candidate_round = store.begin_round(now=100)
+        self.assertEqual(_key(candidate_round.preferred), _key(successful))
+        self.assertEqual(candidate_round.candidates, ())
 
     def test_last_successful_address_is_first_in_attempt_order(self) -> None:
         store = CandidateStore()
@@ -84,12 +96,14 @@ class CandidateStoreTests(unittest.TestCase):
         store.add_beacon(successful, now=2)
         store.mark_successful(successful, now=4)
 
+        candidate_round = store.begin_round(now=4)
+        self.assertEqual(_key(candidate_round.preferred), _key(successful))
         self.assertEqual(
-            tuple(map(_key, store.ordered_candidates(now=4))),
-            tuple(map(_key, (successful, newer, older))),
+            tuple(map(_key, candidate_round.candidates)),
+            tuple(map(_key, (newer, older))),
         )
 
-    def test_ack_without_heartbeat_defers_candidate_to_end(self) -> None:
+    def test_ack_without_heartbeat_skips_candidate_for_one_round(self) -> None:
         store = CandidateStore()
         failed = _teacher(1)
         other = _teacher(2)
@@ -98,9 +112,15 @@ class CandidateStoreTests(unittest.TestCase):
 
         store.defer_after_hello_ack(failed)
 
+        candidate_round = store.begin_round(now=2)
+        self.assertIsNone(candidate_round.preferred)
         self.assertEqual(
-            tuple(map(_key, store.ordered_candidates(now=2))),
-            tuple(map(_key, (other, failed))),
+            tuple(map(_key, candidate_round.candidates)),
+            (_key(other),),
+        )
+        self.assertEqual(
+            tuple(map(_key, store.begin_round(now=2).candidates)),
+            (_key(failed), _key(other)),
         )
 
     def test_ack_without_heartbeat_temporarily_demotes_last_success(self) -> None:
@@ -113,10 +133,9 @@ class CandidateStoreTests(unittest.TestCase):
 
         store.defer_after_hello_ack(previous_success)
 
-        self.assertEqual(
-            tuple(map(_key, store.ordered_candidates(now=3))),
-            tuple(map(_key, (other, previous_success))),
-        )
+        candidate_round = store.begin_round(now=3)
+        self.assertIsNone(candidate_round.preferred)
+        self.assertEqual(tuple(map(_key, candidate_round.candidates)), (_key(other),))
 
     def test_expired_beacons_are_removed(self) -> None:
         store = CandidateStore(candidate_timeout=15)
@@ -138,7 +157,8 @@ class CandidateStoreTests(unittest.TestCase):
 
         store.add_beacon(newcomer, now=4)
 
-        candidates = store.ordered_candidates(now=4)
+        candidate_round = store.begin_round(now=4)
+        candidates = (candidate_round.preferred, *candidate_round.candidates)
         self.assertEqual(len(candidates), 2)
         self.assertEqual(_key(candidates[0]), _key(preferred))
         self.assertIn(_key(newcomer), {_key(item) for item in candidates})

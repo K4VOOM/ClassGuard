@@ -3,13 +3,16 @@ import hashlib
 import json
 import secrets
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 from uuid import UUID, uuid4
 
 from websockets.asyncio.client import connect
+from websockets.asyncio.server import serve
 
+from classguard.agent.candidates import CandidateRound
 from classguard.agent.client import (
     AgentClient,
     AuthenticatedConnection,
@@ -272,7 +275,14 @@ class TeacherServerTests(unittest.IsolatedAsyncioTestCase):
     async def test_agent_reconnects_to_same_address_after_server_restart(self) -> None:
         port = self.server.port
         updates: asyncio.Queue[DiscoveredTeacher] = asyncio.Queue()
-        updates.put_nowait(DiscoveredTeacher(TEACHER_ID, "127.0.0.1", port, 0))
+        updates.put_nowait(
+            DiscoveredTeacher(
+                TEACHER_ID,
+                "127.0.0.1",
+                port,
+                time.monotonic(),
+            ),
+        )
         client = AgentClient(
             updates,
             private_key=self.agent_private_key,
@@ -280,6 +290,14 @@ class TeacherServerTests(unittest.IsolatedAsyncioTestCase):
             device_uuid=DEVICE_UUID,
             pc_id="PC_restart",
         )
+        attempted_ports: list[int] = []
+        prepare_handshake = client._prepare_handshake
+
+        async def record_attempt(teacher: DiscoveredTeacher):
+            attempted_ports.append(teacher.ws_port)
+            return await prepare_handshake(teacher)
+
+        client._prepare_handshake = record_attempt
 
         with (
             patch("classguard.agent.client.HEARTBEAT_INTERVAL_SECONDS", 0.05),
@@ -289,9 +307,29 @@ class TeacherServerTests(unittest.IsolatedAsyncioTestCase):
             client_task = asyncio.create_task(client.run())
             try:
                 await asyncio.wait_for(
-                    self._wait_until(lambda: DEVICE_UUID in self.server.sessions),
+                    self._wait_until(
+                        lambda: (
+                                DEVICE_UUID in self.server.sessions
+                                and self.server.sessions[DEVICE_UUID].online
+                                and client.teacher_id == TEACHER_ID
+                        ),
+                    ),
                     timeout=2,
                 )
+                self.assertEqual(client.teacher_id, TEACHER_ID)
+                updates.put_nowait(
+                    DiscoveredTeacher(
+                        TEACHER_ID,
+                        "127.0.0.1",
+                        port + 1,
+                        time.monotonic(),
+                    ),
+                )
+                await asyncio.wait_for(
+                    self._wait_until(lambda: len(client.candidates) == 2),
+                    timeout=1,
+                )
+                attempted_ports.clear()
                 self.server_task.cancel()
                 with self.assertRaises(asyncio.CancelledError):
                     await self.server_task
@@ -307,6 +345,8 @@ class TeacherServerTests(unittest.IsolatedAsyncioTestCase):
                         ),
                         timeout=2,
                     )
+                    self.assertEqual(attempted_ports[0], port)
+                    self.assertNotIn(port + 1, attempted_ports)
                 finally:
                     restarted_task.cancel()
                     with self.assertRaises(asyncio.CancelledError):
@@ -315,6 +355,87 @@ class TeacherServerTests(unittest.IsolatedAsyncioTestCase):
                 client_task.cancel()
                 with self.assertRaises(asyncio.CancelledError):
                     await client_task
+
+    async def test_fake_teacher_beacon_first_does_not_block_real_teacher(self) -> None:
+        fake_received_hello = asyncio.Event()
+
+        async def fake_teacher(connection) -> None:
+            raw_hello = await connection.recv()
+            hello = json.loads(raw_hello)
+            fake_received_hello.set()
+            await connection.send(
+                _signed_message(
+                    self.foreign_private_key,
+                    "HELLO_ACK",
+                    TEACHER_ID,
+                    DEVICE_UUID,
+                    {
+                        "client_nonce": hello["payload"]["client_nonce"],
+                        "server_nonce": secrets.token_hex(32),
+                    },
+                ),
+            )
+
+        fake_server = await serve(fake_teacher, "127.0.0.1", 0)
+        fake_port = fake_server.sockets[0].getsockname()[1]
+        updates: asyncio.Queue[DiscoveredTeacher] = asyncio.Queue()
+        now = time.monotonic()
+        updates.put_nowait(
+            DiscoveredTeacher(TEACHER_ID, "127.0.0.1", fake_port, now + 1),
+        )
+        updates.put_nowait(
+            DiscoveredTeacher(TEACHER_ID, "127.0.0.1", self.server.port, now),
+        )
+        client = AgentClient(
+            updates,
+            private_key=self.agent_private_key,
+            teacher_public_key=self.teacher_public_key,
+            device_uuid=DEVICE_UUID,
+            pc_id="PC_fake-first",
+        )
+        attempted_ports: list[int] = []
+        prepare_handshake = client._prepare_handshake
+
+        async def record_attempt(teacher: DiscoveredTeacher):
+            attempted_ports.append(teacher.ws_port)
+            return await prepare_handshake(teacher)
+
+        client._prepare_handshake = record_attempt
+
+        with patch("classguard.agent.client.HEARTBEAT_INTERVAL_SECONDS", 0.02):
+            client_task = asyncio.create_task(client.run())
+            try:
+                await asyncio.wait_for(fake_received_hello.wait(), timeout=1)
+                await asyncio.wait_for(
+                    self._wait_until(
+                        lambda: (
+                                DEVICE_UUID in self.server.sessions
+                                and self.server.sessions[DEVICE_UUID].online
+                        ),
+                    ),
+                    timeout=1,
+                )
+                self.assertEqual(attempted_ports[0], fake_port)
+                self.assertEqual(client.teacher_id, TEACHER_ID)
+                session = self.server.sessions[DEVICE_UUID]
+
+                updates.put_nowait(
+                    DiscoveredTeacher(
+                        "neighbor",
+                        "127.0.0.2",
+                        8765,
+                        time.monotonic(),
+                    ),
+                )
+                await asyncio.sleep(0.05)
+                self.assertIs(self.server.sessions[DEVICE_UUID], session)
+                self.assertEqual(len(client.candidates), 2)
+            finally:
+                client_task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await client_task
+                fake_server.close()
+                await fake_server.wait_closed()
 
     async def _wait_until(self, predicate) -> None:
         async with asyncio.timeout(1):
@@ -338,27 +459,12 @@ class AgentClientTests(unittest.IsolatedAsyncioTestCase):
             **kwargs,
         )
 
-    async def test_device_uuid_is_persisted_and_reused(self) -> None:
-        with tempfile.TemporaryDirectory() as temp_dir:
-            path = Path(temp_dir) / "device_uuid"
-
-            first = load_or_create_device_uuid(path)
-            second = load_or_create_device_uuid(path)
-
-            self.assertEqual(first, second)
-            self.assertEqual(str(UUID(first)), first)
-
-    async def test_connect_disables_environment_proxy_discovery(self) -> None:
-        client = self._client()
-        client._retry_index = 3
-        teacher = DiscoveredTeacher(TEACHER_ID, "127.0.0.1", 8765, 1)
-        server_nonce = secrets.token_hex(32)
-        teacher_private_key = self.teacher_private_key
-
+    def _fake_teacher_websocket(self, signing_key):
         class FakeWebSocket:
             def __init__(self) -> None:
                 self.sent: list[str] = []
                 self.ack: str | None = None
+                self.closed = False
 
             async def send(self, raw: str) -> None:
                 self.sent.append(raw)
@@ -374,10 +480,10 @@ class AgentClientTests(unittest.IsolatedAsyncioTestCase):
                                 recipient=DEVICE_UUID,
                                 payload={
                                     "client_nonce": message["payload"]["client_nonce"],
-                                    "server_nonce": server_nonce,
+                                    "server_nonce": secrets.token_hex(32),
                                 },
                             ),
-                            teacher_private_key,
+                            signing_key,
                         ),
                     )
 
@@ -386,99 +492,282 @@ class AgentClientTests(unittest.IsolatedAsyncioTestCase):
                 return self.ack
 
             async def close(self) -> None:
-                return None
+                self.closed = True
 
-        websocket = FakeWebSocket()
+        return FakeWebSocket()
+
+    async def test_device_uuid_is_persisted_and_reused(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "device_uuid"
+
+            first = load_or_create_device_uuid(path)
+            second = load_or_create_device_uuid(path)
+
+            self.assertEqual(first, second)
+            self.assertEqual(str(UUID(first)), first)
+
+    async def test_connect_disables_environment_proxy_discovery(self) -> None:
+        client = self._client()
+        client._retry_index = 3
+        teacher = DiscoveredTeacher(TEACHER_ID, "127.0.0.1", 8765, 1)
+        websocket = self._fake_teacher_websocket(self.teacher_private_key)
         with patch(
             "classguard.agent.client.connect",
             new=AsyncMock(return_value=websocket),
         ) as connect_mock:
-            session = await client._open_connection(teacher)
+            pending = await client._prepare_handshake(teacher)
 
         self.assertIsNone(connect_mock.await_args.kwargs["proxy"])
-        self.assertEqual(len(websocket.sent), 2)
+        self.assertEqual(len(websocket.sent), 1)
         client_nonce = json.loads(websocket.sent[0])["payload"]["client_nonce"]
-        self.assertEqual(
-            session.conn_id,
-            hashlib.sha256(
-                f"{client_nonce}:{server_nonce}".encode("utf-8"),
-            ).hexdigest(),
-        )
+        self.assertEqual(pending.client_nonce, client_nonce)
         self.assertEqual(client._retry_index, 3)
 
     async def test_foreign_teacher_key_is_rejected(self) -> None:
         client = self._client()
         teacher = DiscoveredTeacher(TEACHER_ID, "127.0.0.1", 8765, 1)
-        websocket = AsyncMock()
-        hello_payload = {
-            "device_uuid": DEVICE_UUID,
-            "pc_id": "PC_1",
-            "client_nonce": secrets.token_hex(32),
-        }
-        client_nonce = hello_payload["client_nonce"]
-        ack = sign_envelope(
-            make_envelope(
-                message_type="HELLO_ACK",
-                msg_id=str(uuid4()),
-                nonce=secrets.token_hex(16),
-                sender=TEACHER_ID,
-                recipient=DEVICE_UUID,
-                payload={
-                    "client_nonce": client_nonce,
-                    "server_nonce": secrets.token_hex(32),
-                },
-            ),
-            self.foreign_teacher_private_key,
-        )
-        websocket.recv = AsyncMock(return_value=json.dumps(ack))
+        websocket = self._fake_teacher_websocket(self.foreign_teacher_private_key)
         with patch(
-            "classguard.agent.client.connect",
-            new=AsyncMock(return_value=websocket),
+                "classguard.agent.client.connect",
+                new=AsyncMock(return_value=websocket),
         ):
             with self.assertRaisesRegex(ValueError, "signature"):
-                await client._open_connection(teacher)
+                await client._prepare_handshake(teacher)
 
-        self.assertEqual(websocket.send.await_count, 1)
-        websocket.close.assert_awaited_once()
+        self.assertEqual(len(websocket.sent), 1)
+        self.assertTrue(websocket.closed)
+
+    async def test_only_first_valid_hello_ack_winner_gets_confirm(self) -> None:
+        both_hellos_sent = asyncio.Event()
+        hello_count = 0
+        teacher_private_key = self.teacher_private_key
+
+        class AcknowledgingWebSocket:
+            def __init__(self) -> None:
+                self.hello_ack: str | None = None
+                self.heartbeat_ack: str | None = None
+                self.hello_ack_received = False
+                self.confirm_count = 0
+                self.closed = False
+
+            async def send(self, raw: str) -> None:
+                nonlocal hello_count
+                message = json.loads(raw)
+                if message["type"] == "HELLO":
+                    hello_count += 1
+                    self.hello_ack = _signed_message(
+                        teacher_private_key,
+                        "HELLO_ACK",
+                        TEACHER_ID,
+                        DEVICE_UUID,
+                        {
+                            "client_nonce": message["payload"]["client_nonce"],
+                            "server_nonce": secrets.token_hex(32),
+                        },
+                    )
+                    if hello_count == 2:
+                        both_hellos_sent.set()
+                elif message["type"] == "HELLO_CONFIRM":
+                    self.confirm_count += 1
+                elif message["type"] == "HEARTBEAT":
+                    self.heartbeat_ack = _signed_message(
+                        teacher_private_key,
+                        "HEARTBEAT_ACK",
+                        TEACHER_ID,
+                        DEVICE_UUID,
+                        {"server_ts": 1, "policy_ver": "dev"},
+                        conn_id=message["conn_id"],
+                        seq=message["seq"],
+                    )
+
+            async def recv(self) -> str:
+                if not self.hello_ack_received:
+                    assert self.hello_ack is not None
+                    await both_hellos_sent.wait()
+                    self.hello_ack_received = True
+                    return self.hello_ack
+                assert self.heartbeat_ack is not None
+                return self.heartbeat_ack
+
+            async def close(self) -> None:
+                self.closed = True
+
+        first = AcknowledgingWebSocket()
+        second = AcknowledgingWebSocket()
+        client = self._client()
+        candidates = (
+            DiscoveredTeacher(TEACHER_ID, "192.0.2.1", 8765, time.monotonic()),
+            DiscoveredTeacher(TEACHER_ID, "192.0.2.2", 8765, time.monotonic()),
+        )
+        with patch(
+            "classguard.agent.client.connect",
+                new=AsyncMock(side_effect=(first, second)),
+        ):
+            result = await client._attempt_candidates(candidates, timeout=1)
+
+        self.assertIsNotNone(result)
+        assert result is not None
+        session, _ = result
+        self.assertEqual(first.confirm_count + second.confirm_count, 1)
+        winner = first if first.confirm_count else second
+        loser = second if winner is first else first
+        self.assertTrue(loser.closed)
+        await session.websocket.close()
+
+    async def test_hello_ack_without_heartbeat_ack_is_deferred_one_round(self) -> None:
+        client = self._client()
+        client._retry_index = 4
+        candidate = DiscoveredTeacher(
+            TEACHER_ID,
+            "192.0.2.1",
+            8765,
+            time.monotonic(),
+        )
+        other = DiscoveredTeacher(
+            TEACHER_ID,
+            "192.0.2.2",
+            8765,
+            time.monotonic(),
+        )
+        client.candidates.add_beacon(candidate, candidate.last_seen)
+        client.candidates.add_beacon(other, other.last_seen)
+
+        class AckWithoutHeartbeatWebSocket:
+            def __init__(self) -> None:
+                self.hello_ack: str | None = None
+                self.hello_ack_received = False
+                self.closed = False
+
+            async def send(self, raw: str) -> None:
+                message = json.loads(raw)
+                if message["type"] == "HELLO":
+                    self.hello_ack = _signed_message(
+                        self_teacher_key,
+                        "HELLO_ACK",
+                        TEACHER_ID,
+                        DEVICE_UUID,
+                        {
+                            "client_nonce": message["payload"]["client_nonce"],
+                            "server_nonce": secrets.token_hex(32),
+                        },
+                    )
+
+            async def recv(self) -> str:
+                if not self.hello_ack_received:
+                    assert self.hello_ack is not None
+                    self.hello_ack_received = True
+                    return self.hello_ack
+                await asyncio.Future()
+
+            async def close(self) -> None:
+                self.closed = True
+
+        self_teacher_key = self.teacher_private_key
+        websocket = AckWithoutHeartbeatWebSocket()
+        with (
+            patch(
+                "classguard.agent.client.connect",
+                new=AsyncMock(return_value=websocket),
+            ),
+            patch("classguard.agent.client.HEARTBEAT_ACK_TIMEOUT_SECONDS", 1),
+        ):
+            result = await client._attempt_candidates((candidate,), timeout=0.02)
+
+        self.assertIsNone(result)
+        self.assertTrue(websocket.closed)
+        self.assertEqual(client._retry_index, 4)
+        candidate_round = client.candidates.begin_round(time.monotonic())
+        self.assertEqual(
+            tuple(item.ip for item in candidate_round.candidates),
+            ("192.0.2.2",),
+        )
+        next_round = client.candidates.begin_round(time.monotonic())
+        self.assertEqual(
+            {item.ip for item in next_round.candidates},
+            {"192.0.2.1", "192.0.2.2"},
+        )
 
     async def test_other_teacher_beacons_are_ignored(self) -> None:
-        updates: asyncio.Queue[DiscoveredTeacher] = asyncio.Queue()
-        expected = DiscoveredTeacher("teacher-1", "192.168.1.1", 8765, 1)
         client = self._client(teacher_id="teacher-1")
-        updates = client.updates
-        updates.put_nowait(DiscoveredTeacher("neighbor", "192.168.1.2", 8765, 1))
-        updates.put_nowait(expected)
-        self.assertEqual(await client._latest_queued_teacher(), expected)
-
+        updates = client.beacons
         watcher = asyncio.create_task(client._watch_addresses())
         try:
-            updates.put_nowait(DiscoveredTeacher("neighbor", "192.168.1.3", 8765, 2))
-            updates.put_nowait(DiscoveredTeacher("teacher-1", "192.168.1.4", 8765, 3))
-            updates.put_nowait(DiscoveredTeacher("neighbor", "192.168.1.5", 8765, 4))
+            updates.put_nowait(
+                DiscoveredTeacher(
+                    "neighbor",
+                    "192.168.1.2",
+                    8765,
+                    time.monotonic(),
+                ),
+            )
+            updates.put_nowait(
+                DiscoveredTeacher(
+                    "teacher-1",
+                    "192.168.1.4",
+                    8765,
+                    time.monotonic(),
+                ),
+            )
 
-            await asyncio.wait_for(client._address_changed.wait(), timeout=1)
-            self.assertEqual(client._teacher.ip, "192.168.1.4")
+            await self._wait_until(lambda: len(client.candidates) == 1)
+            candidate_round = client.candidates.begin_round(time.monotonic())
+            self.assertEqual(candidate_round.candidates[0].teacher_id, "teacher-1")
+            self.assertEqual(candidate_round.candidates[0].ip, "192.168.1.4")
         finally:
             watcher.cancel()
             await asyncio.gather(watcher, return_exceptions=True)
 
-    async def test_newest_address_interrupts_reconnect_pause(self) -> None:
+    async def test_beacon_during_attempt_does_not_reset_backoff_or_cancel_it(
+        self,
+    ) -> None:
         client = self._client(teacher_id=TEACHER_ID)
-        client._teacher = DiscoveredTeacher(TEACHER_ID, "192.168.1.1", 8765, 1)
         watcher = asyncio.create_task(client._watch_addresses())
-        retry = asyncio.create_task(client._wait_before_retry(30))
+        teacher = DiscoveredTeacher(
+            TEACHER_ID,
+            "192.168.1.1",
+            8765,
+            time.monotonic(),
+        )
+        started = asyncio.Event()
+        finish = asyncio.Event()
+
+        async def attempt(*args, **kwargs):
+            started.set()
+            await finish.wait()
+            return None
+
+        client._attempt_candidates = attempt
+        client._retry_index = 3
+        round_task = asyncio.create_task(
+            client._attempt_round(CandidateRound(teacher, ())),
+        )
         try:
-            client.updates.put_nowait(
-                DiscoveredTeacher(TEACHER_ID, "192.168.1.2", 8765, 2),
+            await asyncio.wait_for(started.wait(), timeout=1)
+            client.beacons.put_nowait(
+                DiscoveredTeacher(
+                    TEACHER_ID,
+                    "192.168.1.2",
+                    8765,
+                    time.monotonic(),
+                ),
             )
-            client.updates.put_nowait(
-                DiscoveredTeacher(TEACHER_ID, "192.168.1.3", 8765, 3),
-            )
-            self.assertTrue(await asyncio.wait_for(retry, timeout=1))
-            self.assertEqual(client._teacher.ip, "192.168.1.3")
+            await self._wait_until(lambda: len(client.candidates) == 1)
+            self.assertFalse(round_task.done())
+            self.assertEqual(client._retry_index, 3)
+            finish.set()
+            self.assertIsNone(await round_task)
         finally:
+            finish.set()
+            if not round_task.done():
+                round_task.cancel()
+            await asyncio.gather(round_task, return_exceptions=True)
             watcher.cancel()
             await asyncio.gather(watcher, return_exceptions=True)
+
+    async def _wait_until(self, predicate) -> None:
+        async with asyncio.timeout(1):
+            while not predicate():
+                await asyncio.sleep(0.01)
 
     async def test_missing_heartbeat_ack_times_out(self) -> None:
         class NoAckConnection:

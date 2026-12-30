@@ -7,6 +7,7 @@ import os
 import secrets
 import socket
 import sys
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -19,6 +20,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import WebSocketException
 
+from classguard.agent.candidates import CandidateRound, CandidateStore
 from classguard.agent.listener import DiscoveredTeacher, TeacherListener
 from classguard.core.crypto import (
     key_id,
@@ -40,6 +42,8 @@ HEARTBEAT_INTERVAL_SECONDS = 5.0
 HEARTBEAT_ACK_TIMEOUT_SECONDS = 15.0
 CONNECT_TIMEOUT_SECONDS = 5.0
 HANDSHAKE_TIMEOUT_SECONDS = 10.0
+PREFERRED_ATTEMPT_TIMEOUT_SECONDS = 3.0
+CANDIDATE_RACE_TIMEOUT_SECONDS = 4.0
 RETRY_DELAYS_SECONDS = (2.0, 4.0, 8.0, 12.0, 16.0)
 ONGOING_RETRY_DELAY_SECONDS = 12.0
 
@@ -51,6 +55,14 @@ class AuthenticatedConnection:
     send_seq: int = 0
     recv_seq: int = 0
     heartbeat_acknowledged: bool = False
+
+
+@dataclass
+class PendingHandshake:
+    websocket: ClientConnection
+    teacher: DiscoveredTeacher
+    client_nonce: str
+    server_nonce: str
 
 
 def default_device_uuid_path() -> Path:
@@ -95,7 +107,7 @@ def load_or_create_device_uuid(path: Path | None = None) -> str:
 class AgentClient:
     def __init__(
         self,
-        updates: asyncio.Queue[DiscoveredTeacher],
+        beacons: asyncio.Queue[DiscoveredTeacher],
         *,
         private_key: Ed25519PrivateKey,
         teacher_public_key: Ed25519PublicKey,
@@ -103,161 +115,182 @@ class AgentClient:
         pc_id: str | None = None,
         teacher_id: str | None = None,
     ) -> None:
-        self.updates = updates
+        self.beacons = beacons
         self.private_key = private_key
         self.teacher_public_key = teacher_public_key
         self.device_uuid = device_uuid if device_uuid is not None else str(uuid4())
         self.pc_id = pc_id or socket.gethostname()
         self.teacher_id = teacher_id
-        self._teacher: DiscoveredTeacher | None = None
-        self._address_changed = asyncio.Event()
+        self.candidates = CandidateStore()
+        self._candidate_available = asyncio.Event()
         self._retry_index = 0
 
     async def run(self) -> None:
-        self._teacher = await self._latest_queued_teacher()
         address_watcher = asyncio.create_task(self._watch_addresses())
         try:
             while True:
-                teacher = self._teacher
-                if teacher is None:
-                    raise RuntimeError("The initial teacher address was not set")
+                candidate_round = await self._next_round()
+                connection_result = await self._attempt_round(candidate_round)
+                if connection_result is None:
+                    delay = self._retry_delay(self._retry_index)
+                    self._retry_index += 1
+                    await asyncio.sleep(delay)
+                    continue
 
+                session, teacher = connection_result
+                logger.info(
+                    "Підключився до вчителя %s за адресою %s:%d",
+                    teacher.teacher_id,
+                    teacher.ip,
+                    teacher.ws_port,
+                )
                 try:
-                    session = await self._connect_or_address_change(teacher)
-                    if session is None:
-                        self._retry_index = 0
-                        continue
-
-                    logger.info(
-                        "Підключився до вчителя %s за адресою %s:%d",
-                        teacher.teacher_id,
-                        teacher.ip,
-                        teacher.ws_port,
+                    await self._heartbeat_session(
+                        session,
+                        teacher,
+                        first_acknowledged=True,
                     )
-                    try:
-                        await self._heartbeat_session(session, teacher)
-                    finally:
-                        await session.websocket.close()
-                    logger.warning(
-                        "З'єднання з учителем %s закрилося",
-                        teacher.teacher_id,
-                    )
-                except (OSError, TimeoutError, ValueError, WebSocketException) as exc:
+                except (
+                        OSError,
+                        TimeoutError,
+                        ValueError,
+                        WebSocketException,
+                ) as exc:
                     logger.warning(
                         "Зв'язок із учителем %s втрачено: %s",
                         teacher.teacher_id,
                         exc,
                     )
-
-                if self._address_changed.is_set():
-                    self._address_changed.clear()
-                    self._retry_index = 0
-                    continue
-
-                delay = self._retry_delay(self._retry_index)
-                self._retry_index += 1
-                address_changed = await self._wait_before_retry(delay)
-                if address_changed:
-                    self._retry_index = 0
+                finally:
+                    await session.websocket.close()
         finally:
             address_watcher.cancel()
             await asyncio.gather(address_watcher, return_exceptions=True)
 
-    async def _latest_queued_teacher(self) -> DiscoveredTeacher:
-        while True:
-            teacher = await self.updates.get()
-            if self.teacher_id is None:
-                self.teacher_id = teacher.teacher_id
-                return teacher
-            if teacher.teacher_id == self.teacher_id:
-                return teacher
-            logger.info(
-                "Ігнорую маяк учителя %s; закріплений учитель %s",
-                teacher.teacher_id,
-                self.teacher_id,
-            )
-
     async def _watch_addresses(self) -> None:
         while True:
-            teacher = await self.updates.get()
-            latest_matching = teacher if teacher.teacher_id == self.teacher_id else None
-            if latest_matching is None:
-                logger.info(
+            teacher = await self.beacons.get()
+            if self.teacher_id is not None and teacher.teacher_id != self.teacher_id:
+                logger.debug(
                     "Ігнорую маяк учителя %s; закріплений учитель %s",
                     teacher.teacher_id,
                     self.teacher_id,
                 )
-            while not self.updates.empty():
-                queued_teacher = self.updates.get_nowait()
-                if queued_teacher.teacher_id == self.teacher_id:
-                    latest_matching = queued_teacher
-                else:
-                    logger.info(
-                        "Ігнорую маяк учителя %s; закріплений учитель %s",
-                        queued_teacher.teacher_id,
-                        self.teacher_id,
-                    )
-
-            if latest_matching is None:
                 continue
 
+            if self.candidates.add_beacon(teacher, teacher.last_seen):
+                self._candidate_available.set()
+
+    async def _next_round(self) -> CandidateRound:
+        while True:
+            self._candidate_available.clear()
+            candidate_round = self.candidates.begin_round(time.monotonic())
             if (
-                    self._teacher is None
-                    or self._address_key(latest_matching)
-                    != self._address_key(self._teacher)
+                    candidate_round.preferred is not None
+                    or candidate_round.candidates
             ):
-                self._teacher = latest_matching
-                self._address_changed.set()
-                logger.info(
-                    "Нова адреса вчителя %s: %s:%d",
-                    latest_matching.teacher_id,
-                    latest_matching.ip,
-                    latest_matching.ws_port,
-                )
+                return candidate_round
+            await self._candidate_available.wait()
 
-    async def _connect_or_address_change(
+    async def _attempt_round(
         self,
-        teacher: DiscoveredTeacher,
-    ) -> AuthenticatedConnection | None:
-        if self._address_changed.is_set():
-            self._address_changed.clear()
-            teacher = self._teacher or teacher
-
-        connect_task = asyncio.create_task(self._open_connection(teacher))
-        address_task = asyncio.create_task(self._address_changed.wait())
-        completed: set[asyncio.Task] = set()
-        try:
-            completed, _ = await asyncio.wait(
-                (connect_task, address_task),
-                return_when=asyncio.FIRST_COMPLETED,
+        candidate_round: CandidateRound,
+    ) -> tuple[AuthenticatedConnection, DiscoveredTeacher] | None:
+        if candidate_round.preferred is not None:
+            result = await self._attempt_candidates(
+                (candidate_round.preferred,),
+                timeout=PREFERRED_ATTEMPT_TIMEOUT_SECONDS,
             )
-            if connect_task in completed:
-                return connect_task.result()
+            if result is not None:
+                return result
+
+        if candidate_round.candidates:
+            return await self._attempt_candidates(
+                candidate_round.candidates,
+                timeout=CANDIDATE_RACE_TIMEOUT_SECONDS,
+            )
+        return None
+
+    async def _attempt_candidates(
+        self,
+        teachers: tuple[DiscoveredTeacher, ...],
+        *,
+        timeout: float,
+    ) -> tuple[AuthenticatedConnection, DiscoveredTeacher] | None:
+        pending: PendingHandshake | None = None
+        try:
+            async with asyncio.timeout(timeout):
+                pending = await self._first_valid_hello_ack(teachers)
+                if pending is None:
+                    return None
+                session = await self._complete_handshake(pending)
+                teacher = pending.teacher
+                pending = None
+                self.candidates.mark_successful(teacher, time.monotonic())
+                if self.teacher_id is None:
+                    self.teacher_id = teacher.teacher_id
+                    self.candidates.discard_other_teachers(self.teacher_id)
+                self._retry_index = 0
+                return session, teacher
+        except (OSError, TimeoutError, ValueError, WebSocketException) as exc:
+            if pending is not None:
+                self.candidates.defer_after_hello_ack(pending.teacher)
+            logger.info("Спроба підключення до вчителя не вдалася: %s", exc)
             return None
         finally:
-            for task in (connect_task, address_task):
-                if not task.done():
-                    task.cancel()
-            results = await asyncio.gather(
-                connect_task,
-                address_task,
-                return_exceptions=True,
-            )
-            if connect_task not in completed:
-                result = results[0]
-                if isinstance(result, AuthenticatedConnection):
+            if pending is not None:
+                await pending.websocket.close()
+
+    async def _first_valid_hello_ack(
+        self,
+        teachers: tuple[DiscoveredTeacher, ...],
+    ) -> PendingHandshake | None:
+        tasks = {
+            asyncio.create_task(self._prepare_handshake(teacher)): index
+            for index, teacher in enumerate(teachers)
+        }
+        pending_tasks = set(tasks)
+        winner: PendingHandshake | None = None
+        try:
+            while pending_tasks:
+                completed, pending_tasks = await asyncio.wait(
+                    pending_tasks,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for task in sorted(completed, key=tasks.__getitem__):
+                    try:
+                        candidate = task.result()
+                    except (
+                            OSError,
+                            TimeoutError,
+                            ValueError,
+                            WebSocketException,
+                    ) as exc:
+                        logger.debug("Кандидат не пройшов HELLO: %s", exc)
+                        continue
+                    winner = candidate
+                    break
+                if winner is not None:
+                    return winner
+            return None
+        finally:
+            for task in pending_tasks:
+                task.cancel()
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+            for result in results:
+                if isinstance(result, PendingHandshake) and result is not winner:
                     await result.websocket.close()
 
-    async def _open_connection(
+    async def _prepare_handshake(
         self,
         teacher: DiscoveredTeacher,
-    ) -> AuthenticatedConnection:
+    ) -> PendingHandshake:
         websocket = await connect(
             f"ws://{teacher.ip}:{teacher.ws_port}",
             open_timeout=CONNECT_TIMEOUT_SECONDS,
             proxy=None,
         )
-        sent = False
+        handed_off = False
         try:
             client_nonce = secrets.token_hex(32)
             hello = self._message(
@@ -301,59 +334,82 @@ class AgentClient:
             ):
                 raise ValueError("HELLO_ACK has invalid handshake nonces")
 
-            server_nonce = ack_payload["server_nonce"]
-            confirm = self._message(
-                "HELLO_CONFIRM",
-                teacher.teacher_id,
-                {
-                    "client_nonce": client_nonce,
-                    "server_nonce": server_nonce,
-                },
+            pending = PendingHandshake(
+                websocket=websocket,
+                teacher=teacher,
+                client_nonce=client_nonce,
+                server_nonce=ack_payload["server_nonce"],
             )
-            await asyncio.wait_for(
-                websocket.send(confirm),
-                timeout=HANDSHAKE_TIMEOUT_SECONDS,
-            )
-            conn_id = hashlib.sha256(
-                f"{client_nonce}:{server_nonce}".encode("utf-8"),
-            ).hexdigest()
-            sent = True
-            return AuthenticatedConnection(websocket, conn_id)
+            handed_off = True
+            return pending
         finally:
-            if not sent:
+            if not handed_off:
                 await websocket.close()
+
+    async def _complete_handshake(
+        self,
+        pending: PendingHandshake,
+    ) -> AuthenticatedConnection:
+        confirm = self._message(
+            "HELLO_CONFIRM",
+            pending.teacher.teacher_id,
+            {
+                "client_nonce": pending.client_nonce,
+                "server_nonce": pending.server_nonce,
+            },
+        )
+        await pending.websocket.send(confirm)
+        conn_id = hashlib.sha256(
+            f"{pending.client_nonce}:{pending.server_nonce}".encode("utf-8"),
+        ).hexdigest()
+        session = AuthenticatedConnection(pending.websocket, conn_id)
+        await self._exchange_heartbeat(session, pending.teacher)
+        return session
 
     async def _heartbeat_session(
         self,
         session: AuthenticatedConnection,
         teacher: DiscoveredTeacher,
+        *,
+        first_acknowledged: bool = False,
     ) -> None:
-        while True:
-            session.send_seq += 1
-            heartbeat = self._message(
-                "HEARTBEAT",
-                teacher.teacher_id,
-                {
-                    "status": "online",
-                    "in_session": False,
-                },
-                conn_id=session.conn_id,
-                seq=session.send_seq,
-            )
-            await session.websocket.send(heartbeat)
-            try:
-                raw_ack = await asyncio.wait_for(
-                    session.websocket.recv(),
-                    timeout=HEARTBEAT_ACK_TIMEOUT_SECONDS,
-                )
-            except TimeoutError as exc:
-                raise TimeoutError(
-                    "No HEARTBEAT_ACK received within "
-                    f"{HEARTBEAT_ACK_TIMEOUT_SECONDS:g} seconds",
-                ) from exc
+        if first_acknowledged:
+            await asyncio.sleep(HEARTBEAT_INTERVAL_SECONDS)
 
-            ack = self._decode_message(raw_ack)
-            if (
+        while True:
+            await self._exchange_heartbeat(session, teacher)
+            await asyncio.sleep(HEARTBEAT_INTERVAL_SECONDS)
+
+    async def _exchange_heartbeat(
+        self,
+        session: AuthenticatedConnection,
+        teacher: DiscoveredTeacher,
+    ) -> None:
+        session.send_seq += 1
+        heartbeat = self._message(
+            "HEARTBEAT",
+            teacher.teacher_id,
+            {
+                "status": "online",
+                "in_session": False,
+            },
+            conn_id=session.conn_id,
+            seq=session.send_seq,
+        )
+        await session.websocket.send(heartbeat)
+        try:
+            raw_ack = await asyncio.wait_for(
+                session.websocket.recv(),
+                timeout=HEARTBEAT_ACK_TIMEOUT_SECONDS,
+            )
+        except TimeoutError as exc:
+            raise TimeoutError(
+                "No HEARTBEAT_ACK received within "
+                f"{HEARTBEAT_ACK_TIMEOUT_SECONDS:g} seconds",
+            ) from exc
+
+        ack = self._decode_message(raw_ack)
+        if (
                 not _is_session_envelope(
                     ack,
                     message_type="HEARTBEAT_ACK",
@@ -363,40 +419,17 @@ class AgentClient:
                     seq=session.recv_seq + 1,
                 )
                 or not verify_envelope(
-                    ack,
-                    self.teacher_public_key,
-                    expected_key_id=key_id(self.teacher_public_key),
-                )
-            ):
-                raise ValueError("Received an invalid HEARTBEAT_ACK")
+            ack,
+            self.teacher_public_key,
+            expected_key_id=key_id(self.teacher_public_key),
+        )
+        ):
+            raise ValueError("Received an invalid HEARTBEAT_ACK")
 
-            session.recv_seq = ack["seq"]
-            if not session.heartbeat_acknowledged:
-                session.heartbeat_acknowledged = True
-                self._retry_index = 0
-            await asyncio.sleep(HEARTBEAT_INTERVAL_SECONDS)
-
-    async def _wait_before_retry(self, delay: float) -> bool:
-        if self._address_changed.is_set():
-            self._address_changed.clear()
-            return True
-
-        delay_task = asyncio.create_task(asyncio.sleep(delay))
-        address_task = asyncio.create_task(self._address_changed.wait())
-        try:
-            completed, _ = await asyncio.wait(
-                (delay_task, address_task),
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            if address_task in completed:
-                self._address_changed.clear()
-                return True
-            return False
-        finally:
-            for task in (delay_task, address_task):
-                if not task.done():
-                    task.cancel()
-            await asyncio.gather(delay_task, address_task, return_exceptions=True)
+        session.recv_seq = ack["seq"]
+        if not session.heartbeat_acknowledged:
+            session.heartbeat_acknowledged = True
+            self._retry_index = 0
 
     def _message(
         self,
@@ -457,7 +490,7 @@ async def _run_agent(
 ) -> None:
     listener = TeacherListener(bind_host=bind_host)
     client = AgentClient(
-        listener.updates,
+        listener.beacons,
         private_key=private_key,
         teacher_public_key=teacher_public_key,
         device_uuid=device_uuid,

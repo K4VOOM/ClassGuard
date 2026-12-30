@@ -16,6 +16,12 @@ class _Candidate:
     last_seen: float
 
 
+@dataclass(frozen=True)
+class CandidateRound:
+    preferred: DiscoveredTeacher | None
+    candidates: tuple[DiscoveredTeacher, ...]
+
+
 class CandidateStore:
     def __init__(
         self,
@@ -51,7 +57,7 @@ class CandidateStore:
         self._last_successful: CandidateKey | None = None
         self._deferred: set[CandidateKey] = set()
 
-    def add_beacon(self, teacher: DiscoveredTeacher, now: float) -> None:
+    def add_beacon(self, teacher: DiscoveredTeacher, now: float) -> bool:
         self._validate_now(now)
         self.expire(now)
         key = self._key(teacher)
@@ -62,7 +68,7 @@ class CandidateStore:
                 self._with_last_seen(teacher, last_seen),
                 last_seen,
             )
-            return
+            return True
 
         same_ip = [
             candidate_key
@@ -72,7 +78,7 @@ class CandidateStore:
         if len(same_ip) >= self.max_per_ip:
             removable = [key for key in same_ip if key != self._last_successful]
             if not removable:
-                return
+                return False
             self._remove(self._oldest_key(removable))
 
         if len(self._candidates) >= self.max_candidates:
@@ -82,16 +88,14 @@ class CandidateStore:
                 if candidate_key != self._last_successful
             ]
             if not removable:
-                return
+                return False
             self._remove(self._oldest_key(removable))
-
-        if len(self._candidates) >= self.max_candidates:
-            return
 
         self._candidates[key] = _Candidate(
             self._with_last_seen(teacher, now),
             now,
         )
+        return True
 
     def expire(self, now: float) -> tuple[DiscoveredTeacher, ...]:
         self._validate_now(now)
@@ -116,38 +120,50 @@ class CandidateStore:
         self._deferred.discard(key)
         self._insert_successful(teacher, now)
 
+    def discard_other_teachers(self, teacher_id: str) -> None:
+        for key in tuple(self._candidates):
+            if key[0] != teacher_id:
+                self._remove(key)
+
     def defer_after_hello_ack(self, teacher: DiscoveredTeacher) -> None:
         key = self._key(teacher)
         if key in self._candidates:
             self._deferred.add(key)
 
-    def ordered_candidates(self, now: float) -> tuple[DiscoveredTeacher, ...]:
+    def begin_round(self, now: float) -> CandidateRound:
         self.expire(now)
+        deferred = self._deferred.copy()
+        self._deferred.difference_update(deferred)
         keys = list(self._candidates)
-        ordinary = [
+        eligible = [
             key
             for key in keys
-            if key != self._last_successful and key not in self._deferred
+            if key not in deferred
         ]
-        deferred = [
-            key
-            for key in keys
-            if key in self._deferred and key != self._last_successful
-        ]
-        ordinary.sort(key=self._ordering_key)
-        deferred.sort(key=self._ordering_key)
+        if not eligible:
+            eligible = list(deferred)
 
-        ordered = []
-        if (
-                self._last_successful in self._candidates
-                and self._last_successful not in self._deferred
-        ):
-            ordered.append(self._last_successful)
-        ordered.extend(ordinary)
-        if self._last_successful in self._deferred:
-            deferred.append(self._last_successful)
-        ordered.extend(deferred)
-        return tuple(self._candidates[key].teacher for key in ordered)
+        preferred_key = (
+            self._last_successful
+            if self._last_successful in eligible
+            else None
+        )
+        remainder = [key for key in eligible if key != preferred_key]
+        remainder.sort(
+            key=lambda key: (
+                -self._candidates[key].last_seen,
+                key,
+            ),
+        )
+        preferred = (
+            self._candidates[preferred_key].teacher
+            if preferred_key is not None
+            else None
+        )
+        return CandidateRound(
+            preferred=preferred,
+            candidates=tuple(self._candidates[key].teacher for key in remainder),
+        )
 
     def __len__(self) -> int:
         return len(self._candidates)
@@ -192,9 +208,6 @@ class CandidateStore:
                 key,
             ),
         )
-
-    def _ordering_key(self, key: CandidateKey) -> tuple[float, CandidateKey]:
-        return -self._candidates[key].last_seen, key
 
     def _remove(self, key: CandidateKey) -> _Candidate | None:
         self._deferred.discard(key)

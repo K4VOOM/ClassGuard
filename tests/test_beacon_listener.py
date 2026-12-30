@@ -76,6 +76,23 @@ class TeacherListenerTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     TeacherListener(teacher_timeout=timeout)
 
+    def test_discovered_teacher_cache_is_bounded(self) -> None:
+        listener = TeacherListener()
+
+        for index in range(100):
+            listener._remember_teacher(
+                {
+                    "teacher_id": f"teacher-{index}",
+                    "ip": f"192.0.2.{index % 254 + 1}",
+                    "ws_port": 8000 + index,
+                },
+                float(index),
+            )
+
+        self.assertEqual(len(listener.teachers), 64)
+        self.assertNotIn("teacher-0", listener.teachers)
+        self.assertIn("teacher-99", listener.teachers)
+
     def test_datagram_protocol_queues_only_new_or_changed_addresses(self) -> None:
         async def check_updates() -> None:
             listener = TeacherListener()
@@ -92,14 +109,21 @@ class TeacherListenerTests(unittest.TestCase):
             first_update = listener.updates.get_nowait()
             self.assertEqual(first_update.ip, "192.168.1.10")
             self.assertEqual(first_update.ws_port, 8765)
+            first_beacon = listener.beacons.get_nowait()
+            self.assertEqual(first_beacon.ip, "192.168.1.10")
 
             receive("192.168.1.10", 8765)
             self.assertTrue(listener.updates.empty())
+            refreshed_beacon = listener.beacons.get_nowait()
+            self.assertEqual(refreshed_beacon.ip, "192.168.1.10")
+            self.assertGreater(refreshed_beacon.last_seen, first_beacon.last_seen)
 
             receive("192.168.1.11", 8765)
             changed_update = listener.updates.get_nowait()
             self.assertEqual(changed_update.ip, "192.168.1.11")
             self.assertEqual(changed_update.ws_port, 8765)
+            changed_beacon = listener.beacons.get_nowait()
+            self.assertEqual(changed_beacon.ip, "192.168.1.11")
 
         asyncio.run(check_updates())
 

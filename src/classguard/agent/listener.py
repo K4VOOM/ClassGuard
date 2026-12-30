@@ -14,6 +14,8 @@ logger = logging.getLogger(__name__)
 
 TEACHER_TIMEOUT_SECONDS = 15.0
 EXPIRATION_INTERVAL_SECONDS = 1.0
+DISCOVERY_QUEUE_LIMIT = 64
+MAX_TRACKED_TEACHERS = 64
 
 
 @dataclass(frozen=True)
@@ -43,9 +45,19 @@ class DiscoveryProtocol(asyncio.DatagramProtocol):
         if beacon is None:
             return
 
-        updated_teacher = self.listener._remember_teacher(beacon, time.monotonic())
+        now = time.monotonic()
+        updated_teacher = self.listener._remember_teacher(beacon, now)
         if updated_teacher is not None:
-            self.listener.updates.put_nowait(updated_teacher)
+            self.listener._queue_latest(self.listener.updates, updated_teacher)
+        self.listener._queue_latest(
+            self.listener.beacons,
+            DiscoveredTeacher(
+                teacher_id=beacon["teacher_id"],
+                ip=beacon["ip"],
+                ws_port=beacon["ws_port"],
+                last_seen=now,
+            ),
+        )
 
     def error_received(self, exc: Exception) -> None:
         logger.warning("UDP discovery receive error: %s", exc)
@@ -86,7 +98,21 @@ class TeacherListener:
         self.bind_host = bind_host
         self.teacher_timeout = teacher_timeout
         self.teachers: dict[str, DiscoveredTeacher] = {}
-        self.updates: asyncio.Queue[DiscoveredTeacher] = asyncio.Queue()
+        self.updates: asyncio.Queue[DiscoveredTeacher] = asyncio.Queue(
+            maxsize=DISCOVERY_QUEUE_LIMIT,
+        )
+        self.beacons: asyncio.Queue[DiscoveredTeacher] = asyncio.Queue(
+            maxsize=DISCOVERY_QUEUE_LIMIT,
+        )
+
+    @staticmethod
+    def _queue_latest(
+        queue: asyncio.Queue[DiscoveredTeacher],
+        teacher: DiscoveredTeacher,
+    ) -> None:
+        if queue.full():
+            queue.get_nowait()
+        queue.put_nowait(teacher)
 
     async def run(self) -> None:
         loop = asyncio.get_running_loop()
@@ -147,6 +173,12 @@ class TeacherListener:
             last_seen=now,
         )
         previous = self.teachers.get(teacher_id)
+        if previous is None and len(self.teachers) >= MAX_TRACKED_TEACHERS:
+            oldest_id = min(
+                self.teachers,
+                key=lambda item: (self.teachers[item].last_seen, item),
+            )
+            del self.teachers[oldest_id]
         self.teachers[teacher_id] = teacher
 
         if previous is None:
