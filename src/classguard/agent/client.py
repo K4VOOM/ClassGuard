@@ -40,6 +40,7 @@ logger = logging.getLogger(__name__)
 
 HEARTBEAT_INTERVAL_SECONDS = 5.0
 HEARTBEAT_ACK_TIMEOUT_SECONDS = 15.0
+INITIAL_HEARTBEAT_ACK_TIMEOUT_SECONDS = 5.0
 CONNECT_TIMEOUT_SECONDS = 5.0
 HANDSHAKE_TIMEOUT_SECONDS = 10.0
 PREFERRED_ATTEMPT_TIMEOUT_SECONDS = 3.0
@@ -200,6 +201,7 @@ class AgentClient:
             result = await self._attempt_candidates(
                 (candidate_round.preferred,),
                 timeout=PREFERRED_ATTEMPT_TIMEOUT_SECONDS,
+                total_timeout=PREFERRED_ATTEMPT_TIMEOUT_SECONDS,
             )
             if result is not None:
                 return result
@@ -216,22 +218,40 @@ class AgentClient:
         teachers: tuple[DiscoveredTeacher, ...],
         *,
         timeout: float,
+        total_timeout: float | None = None,
     ) -> tuple[AuthenticatedConnection, DiscoveredTeacher] | None:
         pending: PendingHandshake | None = None
+        deadline = (
+            asyncio.get_running_loop().time() + total_timeout
+            if total_timeout is not None
+            else None
+        )
         try:
             async with asyncio.timeout(timeout):
                 pending = await self._first_valid_hello_ack(teachers)
-                if pending is None:
-                    return None
+            if pending is None:
+                return None
+
+            if deadline is None:
+                heartbeat_timeout = INITIAL_HEARTBEAT_ACK_TIMEOUT_SECONDS
+            else:
+                remaining = deadline - asyncio.get_running_loop().time()
+                if remaining <= 0:
+                    raise TimeoutError("Preferred teacher attempt timed out")
+                heartbeat_timeout = min(
+                    INITIAL_HEARTBEAT_ACK_TIMEOUT_SECONDS,
+                    remaining,
+                )
+            async with asyncio.timeout(heartbeat_timeout):
                 session = await self._complete_handshake(pending)
-                teacher = pending.teacher
-                pending = None
-                self.candidates.mark_successful(teacher, time.monotonic())
-                if self.teacher_id is None:
-                    self.teacher_id = teacher.teacher_id
-                    self.candidates.discard_other_teachers(self.teacher_id)
-                self._retry_index = 0
-                return session, teacher
+
+            teacher = pending.teacher
+            pending = None
+            self.candidates.mark_successful(teacher, time.monotonic())
+            if self.teacher_id is None:
+                self.teacher_id = teacher.teacher_id
+                self.candidates.discard_other_teachers(self.teacher_id)
+            return session, teacher
         except (OSError, TimeoutError, ValueError, WebSocketException) as exc:
             if pending is not None:
                 self.candidates.defer_after_hello_ack(pending.teacher)
@@ -363,7 +383,11 @@ class AgentClient:
             f"{pending.client_nonce}:{pending.server_nonce}".encode("utf-8"),
         ).hexdigest()
         session = AuthenticatedConnection(pending.websocket, conn_id)
-        await self._exchange_heartbeat(session, pending.teacher)
+        await self._exchange_heartbeat(
+            session,
+            pending.teacher,
+            timeout=INITIAL_HEARTBEAT_ACK_TIMEOUT_SECONDS,
+        )
         return session
 
     async def _heartbeat_session(
@@ -384,7 +408,11 @@ class AgentClient:
         self,
         session: AuthenticatedConnection,
         teacher: DiscoveredTeacher,
+        *,
+        timeout: float | None = None,
     ) -> None:
+        if timeout is None:
+            timeout = HEARTBEAT_ACK_TIMEOUT_SECONDS
         session.send_seq += 1
         heartbeat = self._message(
             "HEARTBEAT",
@@ -400,12 +428,12 @@ class AgentClient:
         try:
             raw_ack = await asyncio.wait_for(
                 session.websocket.recv(),
-                timeout=HEARTBEAT_ACK_TIMEOUT_SECONDS,
+                timeout=timeout,
             )
         except TimeoutError as exc:
             raise TimeoutError(
                 "No HEARTBEAT_ACK received within "
-                f"{HEARTBEAT_ACK_TIMEOUT_SECONDS:g} seconds",
+                f"{timeout:g} seconds",
             ) from exc
 
         ack = self._decode_message(raw_ack)

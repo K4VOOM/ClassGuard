@@ -137,6 +137,21 @@ class CandidateStoreTests(unittest.TestCase):
         self.assertIsNone(candidate_round.preferred)
         self.assertEqual(tuple(map(_key, candidate_round.candidates)), (_key(other),))
 
+    def test_deferred_last_success_has_no_preferred_attempt_this_round(self) -> None:
+        store = CandidateStore()
+        successful = _teacher(1)
+        store.add_beacon(successful, now=1)
+        store.mark_successful(successful, now=2)
+        store.defer_after_hello_ack(successful)
+
+        candidate_round = store.begin_round(now=3)
+
+        self.assertIsNone(candidate_round.preferred)
+        self.assertEqual(
+            tuple(map(_key, candidate_round.candidates)),
+            (_key(successful),),
+        )
+
     def test_expired_beacons_are_removed(self) -> None:
         store = CandidateStore(candidate_timeout=15)
         teacher = _teacher(1)

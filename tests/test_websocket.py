@@ -16,6 +16,7 @@ from classguard.agent.candidates import CandidateRound
 from classguard.agent.client import (
     AgentClient,
     AuthenticatedConnection,
+    PendingHandshake,
     load_or_create_device_uuid,
 )
 from classguard.agent.listener import DiscoveredTeacher
@@ -614,6 +615,130 @@ class AgentClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(loser.closed)
         await session.websocket.close()
 
+    async def test_preferred_address_failure_immediately_tries_other_candidates(
+        self,
+    ) -> None:
+        client = self._client()
+        preferred = DiscoveredTeacher(
+            TEACHER_ID,
+            "192.0.2.1",
+            8765,
+            time.monotonic(),
+        )
+        other = DiscoveredTeacher(
+            TEACHER_ID,
+            "192.0.2.2",
+            8765,
+            time.monotonic(),
+        )
+        attempted: list[str] = []
+        prepare_handshake = client._prepare_handshake
+
+        async def record_attempt(teacher: DiscoveredTeacher):
+            attempted.append(teacher.ip)
+            if teacher == preferred:
+                raise OSError("connection refused")
+            return await prepare_handshake(teacher)
+
+        client._prepare_handshake = record_attempt
+        websocket = self._fake_teacher_websocket(self.teacher_private_key)
+        with (
+            patch(
+                "classguard.agent.client.connect",
+                new=AsyncMock(return_value=websocket),
+            ),
+            patch(
+                "classguard.agent.client.INITIAL_HEARTBEAT_ACK_TIMEOUT_SECONDS",
+                0.01,
+            ),
+        ):
+            started = time.monotonic()
+            await client._attempt_round(CandidateRound(preferred, (other,)))
+
+        self.assertEqual(attempted, [preferred.ip, other.ip])
+        self.assertLess(time.monotonic() - started, 1)
+        self.assertTrue(websocket.closed)
+
+    async def test_cancelled_winner_closes_connections_and_drains_tasks(self) -> None:
+        both_hellos_sent = asyncio.Event()
+        hello_count = 0
+        teacher_private_key = self.teacher_private_key
+        preparation_tasks: list[asyncio.Task] = []
+
+        class SilentAfterHelloAckWebSocket:
+            def __init__(self) -> None:
+                self.hello_ack: str | None = None
+                self.hello_ack_received = False
+                self.confirm_count = 0
+                self.closed = False
+
+            async def send(self, raw: str) -> None:
+                nonlocal hello_count
+                message = json.loads(raw)
+                if message["type"] == "HELLO":
+                    hello_count += 1
+                    self.hello_ack = _signed_message(
+                        teacher_private_key,
+                        "HELLO_ACK",
+                        TEACHER_ID,
+                        DEVICE_UUID,
+                        {
+                            "client_nonce": message["payload"]["client_nonce"],
+                            "server_nonce": secrets.token_hex(32),
+                        },
+                    )
+                    if hello_count == 2:
+                        both_hellos_sent.set()
+                elif message["type"] == "HELLO_CONFIRM":
+                    self.confirm_count += 1
+
+            async def recv(self) -> str:
+                if not self.hello_ack_received:
+                    await both_hellos_sent.wait()
+                    self.hello_ack_received = True
+                    assert self.hello_ack is not None
+                    return self.hello_ack
+                await asyncio.Future()
+
+            async def close(self) -> None:
+                self.closed = True
+
+        websockets = (SilentAfterHelloAckWebSocket(), SilentAfterHelloAckWebSocket())
+        client = self._client()
+        teachers = tuple(
+            DiscoveredTeacher(
+                TEACHER_ID,
+                f"192.0.2.{index}",
+                8765,
+                time.monotonic(),
+            )
+                for index in (1, 2)
+        )
+        for teacher in teachers:
+            client.candidates.add_beacon(teacher, teacher.last_seen)
+
+        prepare_handshake = client._prepare_handshake
+
+        async def track_preparation(teacher: DiscoveredTeacher):
+            preparation_tasks.append(asyncio.current_task())
+            return await prepare_handshake(teacher)
+
+        client._prepare_handshake = track_preparation
+        with patch(
+                "classguard.agent.client.connect",
+                new=AsyncMock(side_effect=websockets),
+        ):
+            result = await client._attempt_candidates(
+                teachers,
+                timeout=1,
+                total_timeout=0.02,
+            )
+
+        self.assertIsNone(result)
+        self.assertEqual(sum(ws.confirm_count for ws in websockets), 1)
+        self.assertTrue(all(ws.closed for ws in websockets))
+        self.assertTrue(all(task.done() for task in preparation_tasks))
+
     async def test_hello_ack_without_heartbeat_ack_is_deferred_one_round(self) -> None:
         client = self._client()
         client._retry_index = 4
@@ -669,7 +794,10 @@ class AgentClientTests(unittest.IsolatedAsyncioTestCase):
                 "classguard.agent.client.connect",
                 new=AsyncMock(return_value=websocket),
             ),
-            patch("classguard.agent.client.HEARTBEAT_ACK_TIMEOUT_SECONDS", 1),
+            patch(
+                "classguard.agent.client.INITIAL_HEARTBEAT_ACK_TIMEOUT_SECONDS",
+                0.02,
+            ),
         ):
             result = await client._attempt_candidates((candidate,), timeout=0.02)
 
@@ -764,6 +892,33 @@ class AgentClientTests(unittest.IsolatedAsyncioTestCase):
             watcher.cancel()
             await asyncio.gather(watcher, return_exceptions=True)
 
+    async def test_empty_candidate_store_waits_without_advancing_backoff(self) -> None:
+        client = self._client()
+        client._retry_index = 3
+        watcher = asyncio.create_task(client._watch_addresses())
+        round_task = asyncio.create_task(client._next_round())
+        try:
+            await asyncio.sleep(0)
+            self.assertFalse(round_task.done())
+            self.assertEqual(client._retry_index, 3)
+
+            client.beacons.put_nowait(
+                DiscoveredTeacher(
+                    TEACHER_ID,
+                    "192.168.1.10",
+                    8765,
+                    time.monotonic(),
+                ),
+            )
+            candidate_round = await asyncio.wait_for(round_task, timeout=1)
+            self.assertEqual(len(candidate_round.candidates), 1)
+            self.assertEqual(client._retry_index, 3)
+        finally:
+            if not round_task.done():
+                round_task.cancel()
+            watcher.cancel()
+            await asyncio.gather(round_task, watcher, return_exceptions=True)
+
     async def _wait_until(self, predicate) -> None:
         async with asyncio.timeout(1):
             while not predicate():
@@ -785,6 +940,32 @@ class AgentClientTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(TimeoutError, "No HEARTBEAT_ACK"):
                 await client._heartbeat_session(session, teacher)
         self.assertEqual(client._retry_index, 3)
+
+    async def test_initial_heartbeat_ack_uses_short_timeout(self) -> None:
+        client = self._client()
+        client._retry_index = 4
+        teacher = DiscoveredTeacher(TEACHER_ID, "127.0.0.1", 8765, 1)
+        websocket = self._fake_teacher_websocket(self.teacher_private_key)
+        pending = PendingHandshake(
+            websocket=websocket,
+            teacher=teacher,
+            client_nonce=secrets.token_hex(32),
+            server_nonce=secrets.token_hex(32),
+        )
+
+        async def no_ack():
+            await asyncio.Future()
+
+        websocket.recv = no_ack
+
+        with patch(
+                "classguard.agent.client.INITIAL_HEARTBEAT_ACK_TIMEOUT_SECONDS",
+                0.02,
+        ):
+            with self.assertRaisesRegex(TimeoutError, "0.02 seconds"):
+                await client._complete_handshake(pending)
+
+        self.assertEqual(client._retry_index, 4)
 
     async def test_first_valid_heartbeat_ack_resets_reconnect_backoff(self) -> None:
         client = self._client()

@@ -146,6 +146,7 @@ class CandidateStore:
         preferred_key = (
             self._last_successful
             if self._last_successful in eligible
+               and self._last_successful not in deferred
             else None
         )
         remainder = [key for key in eligible if key != preferred_key]
