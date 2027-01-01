@@ -438,6 +438,73 @@ class TeacherServerTests(unittest.IsolatedAsyncioTestCase):
                 fake_server.close()
                 await fake_server.wait_closed()
 
+    async def test_silent_fake_teacher_cannot_block_real_teacher_or_leak_tasks(
+        self,
+    ) -> None:
+        fake_received_hello = asyncio.Event()
+        fake_connection_closed = asyncio.Event()
+
+        async def silent_teacher(connection) -> None:
+            try:
+                await connection.recv()
+                connection.protocol.send_close = lambda _code, _reason: None
+                fake_received_hello.set()
+                await connection.wait_closed()
+            finally:
+                fake_connection_closed.set()
+
+        fake_server = await serve(silent_teacher, "127.0.0.1", 0)
+        fake_port = fake_server.sockets[0].getsockname()[1]
+        beacons: asyncio.Queue[DiscoveredTeacher] = asyncio.Queue()
+        now = time.monotonic()
+        beacons.put_nowait(
+            DiscoveredTeacher(TEACHER_ID, "127.0.0.1", fake_port, now + 1),
+        )
+        beacons.put_nowait(
+            DiscoveredTeacher(TEACHER_ID, "127.0.0.1", self.server.port, now),
+        )
+        client = AgentClient(
+            beacons,
+            private_key=self.agent_private_key,
+            teacher_public_key=self.teacher_public_key,
+            device_uuid=DEVICE_UUID,
+            pc_id="PC_silent-fake",
+        )
+        preparation_tasks: list[asyncio.Task] = []
+        prepare_handshake = client._prepare_handshake
+
+        async def track_preparation(teacher: DiscoveredTeacher):
+            preparation_tasks.append(asyncio.current_task())
+            return await prepare_handshake(teacher)
+
+        client._prepare_handshake = track_preparation
+        client_task = asyncio.create_task(client.run())
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        try:
+            await asyncio.wait_for(fake_received_hello.wait(), timeout=1)
+            await asyncio.wait_for(
+                self._wait_until(
+                    lambda: (
+                            DEVICE_UUID in self.server.sessions
+                            and self.server.sessions[DEVICE_UUID].online
+                    ),
+                ),
+                timeout=1,
+            )
+            self.assertLess(loop.time() - started, 1)
+        finally:
+            client_task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await client_task
+            await asyncio.wait_for(fake_connection_closed.wait(), timeout=1)
+            fake_server.close()
+            await fake_server.wait_closed()
+
+        self.assertFalse(client._cleanup_tasks)
+        self.assertTrue(preparation_tasks)
+        self.assertTrue(all(task.done() for task in preparation_tasks))
+
     async def _wait_until(self, predicate) -> None:
         async with asyncio.timeout(1):
             while not predicate():
@@ -612,8 +679,10 @@ class AgentClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first.confirm_count + second.confirm_count, 1)
         winner = first if first.confirm_count else second
         loser = second if winner is first else first
+        await self._wait_until(lambda: loser.closed)
         self.assertTrue(loser.closed)
         await session.websocket.close()
+        await client._stop_cleanup_tasks()
 
     async def test_preferred_address_failure_immediately_tries_other_candidates(
         self,

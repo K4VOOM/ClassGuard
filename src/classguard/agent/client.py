@@ -8,9 +8,10 @@ import secrets
 import socket
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Coroutine, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 from uuid import UUID, uuid4
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import (
@@ -45,6 +46,7 @@ CONNECT_TIMEOUT_SECONDS = 5.0
 HANDSHAKE_TIMEOUT_SECONDS = 10.0
 PREFERRED_ATTEMPT_TIMEOUT_SECONDS = 3.0
 CANDIDATE_RACE_TIMEOUT_SECONDS = 4.0
+WEBSOCKET_CLEANUP_TIMEOUT_SECONDS = 0.25
 RETRY_DELAYS_SECONDS = (2.0, 4.0, 8.0, 12.0, 16.0)
 ONGOING_RETRY_DELAY_SECONDS = 12.0
 
@@ -125,6 +127,7 @@ class AgentClient:
         self.candidates = CandidateStore()
         self._candidate_available = asyncio.Event()
         self._retry_index = 0
+        self._cleanup_tasks: set[asyncio.Task[None]] = set()
 
     async def run(self) -> None:
         address_watcher = asyncio.create_task(self._watch_addresses())
@@ -163,10 +166,11 @@ class AgentClient:
                         exc,
                     )
                 finally:
-                    await session.websocket.close()
+                    await self._close_websocket(session.websocket)
         finally:
             address_watcher.cancel()
             await asyncio.gather(address_watcher, return_exceptions=True)
+            await self._stop_cleanup_tasks()
 
     async def _watch_addresses(self) -> None:
         while True:
@@ -259,7 +263,7 @@ class AgentClient:
             return None
         finally:
             if pending is not None:
-                await pending.websocket.close()
+                await self._close_websocket(pending.websocket)
 
     async def _first_valid_hello_ack(
         self,
@@ -271,6 +275,7 @@ class AgentClient:
         }
         pending_tasks = set(tasks)
         winner: PendingHandshake | None = None
+        winner_task: asyncio.Task[PendingHandshake] | None = None
         try:
             while pending_tasks:
                 completed, pending_tasks = await asyncio.wait(
@@ -289,17 +294,84 @@ class AgentClient:
                         logger.debug("Кандидат не пройшов HELLO: %s", exc)
                         continue
                     winner = candidate
+                    winner_task = task
                     break
                 if winner is not None:
                     return winner
             return None
         finally:
-            for task in pending_tasks:
-                task.cancel()
-            results = await asyncio.gather(*tasks, return_exceptions=True)
-            for result in results:
-                if isinstance(result, PendingHandshake) and result is not winner:
-                    await result.websocket.close()
+            for task in tasks:
+                if task is not winner_task:
+                    task.cancel()
+            self._track_cleanup_task(
+                self._drain_race_tasks(tasks, winner_task, winner),
+            )
+
+    async def _drain_race_tasks(
+        self,
+        tasks: dict[asyncio.Task[PendingHandshake], int],
+        winner_task: asyncio.Task[PendingHandshake] | None,
+        winner: PendingHandshake | None,
+    ) -> None:
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        losers: list[ClientConnection] = []
+        for task, result in zip(tasks, results):
+            if (
+                    isinstance(result, PendingHandshake)
+                    and task is not winner_task
+                    and result is not winner
+            ):
+                losers.append(result.websocket)
+        if losers:
+            await asyncio.gather(
+                *(self._close_websocket(websocket) for websocket in losers),
+            )
+
+    def _track_cleanup_task(
+        self,
+        coroutine: Coroutine[Any, Any, None],
+    ) -> None:
+        task = asyncio.create_task(coroutine)
+        self._cleanup_tasks.add(task)
+        task.add_done_callback(self._cleanup_task_finished)
+
+    def _cleanup_task_finished(self, task: asyncio.Task[None]) -> None:
+        self._cleanup_tasks.discard(task)
+        if task.cancelled():
+            return
+        error = task.exception()
+        if error is not None:
+            logger.error(
+                "WebSocket candidate cleanup failed",
+                exc_info=(type(error), error, error.__traceback__),
+            )
+
+    async def _stop_cleanup_tasks(self) -> None:
+        tasks = tuple(self._cleanup_tasks)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _close_websocket(self, websocket: ClientConnection) -> None:
+        try:
+            async with asyncio.timeout(WEBSOCKET_CLEANUP_TIMEOUT_SECONDS):
+                await websocket.close()
+        except TimeoutError:
+            logger.debug("WebSocket close handshake timed out; aborting transport")
+            self._abort_websocket_transport(websocket)
+        except asyncio.CancelledError:
+            self._abort_websocket_transport(websocket)
+            raise
+        except (OSError, WebSocketException) as exc:
+            logger.debug("WebSocket close failed; aborting transport: %s", exc)
+            self._abort_websocket_transport(websocket)
+
+    @staticmethod
+    def _abort_websocket_transport(websocket: ClientConnection) -> None:
+        transport = getattr(websocket, "transport", None)
+        if transport is not None:
+            transport.abort()
 
     async def _prepare_handshake(
         self,
@@ -364,7 +436,7 @@ class AgentClient:
             return pending
         finally:
             if not handed_off:
-                await websocket.close()
+                await self._close_websocket(websocket)
 
     async def _complete_handshake(
         self,
