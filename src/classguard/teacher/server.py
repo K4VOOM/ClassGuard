@@ -8,6 +8,7 @@ import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 from uuid import UUID, uuid4
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import (
@@ -54,6 +55,21 @@ class ClientSession:
     online: bool = False
 
 
+@dataclass(frozen=True)
+class DeviceState:
+    device_uuid: str
+    pc_id: str | None
+    online: bool
+    status_since: float
+
+
+@dataclass(frozen=True)
+class ServerEvent:
+    kind: Literal["snapshot", "device"]
+    devices: tuple[DeviceState, ...] = ()
+    device: DeviceState | None = None
+
+
 class TeacherServer:
     def __init__(
         self,
@@ -72,6 +88,8 @@ class TeacherServer:
         self.private_key = private_key
         self.agent_public_keys_dir = agent_public_keys_dir
         self.sessions: dict[str, ClientSession] = {}
+        self.devices = self._load_known_devices()
+        self.events: asyncio.Queue[ServerEvent] = asyncio.Queue()
         self.started = asyncio.Event()
 
     async def run(self) -> None:
@@ -88,6 +106,45 @@ class TeacherServer:
         finally:
             server.close()
             await server.wait_closed()
+
+    def _load_known_devices(self) -> dict[str, DeviceState]:
+        devices = {}
+        now = time.time()
+        for key_path in sorted(self.agent_public_keys_dir.glob("*.pub")):
+            device_uuid = key_path.stem
+            try:
+                if str(UUID(device_uuid)) != device_uuid:
+                    raise ValueError("filename isn't a canonical UUID")
+                load_public_key(key_path.read_bytes())
+            except (OSError, ValueError) as exc:
+                logger.warning(
+                    "Skipping invalid agent public key %s: %s",
+                    key_path,
+                    exc,
+                )
+                continue
+            devices[device_uuid] = DeviceState(
+                device_uuid=device_uuid,
+                pc_id=None,
+                online=False,
+                status_since=now,
+            )
+        return devices
+
+    async def request_snapshot(self) -> None:
+        self.events.put_nowait(
+            ServerEvent(
+                kind="snapshot",
+                devices=tuple(
+                    self.devices[device_uuid]
+                        for device_uuid in sorted(self.devices)
+                ),
+            ),
+        )
+
+    def _publish_device(self, device: DeviceState) -> None:
+        self.devices[device.device_uuid] = device
+        self.events.put_nowait(ServerEvent(kind="device", device=device))
 
     async def _handle_connection(self, connection: ServerConnection) -> None:
         session: ClientSession | None = None
@@ -221,6 +278,19 @@ class TeacherServer:
                 conn_id=conn_id,
                 last_heartbeat=time.monotonic(),
             )
+            previous_device = self.devices.get(device_uuid)
+            device = DeviceState(
+                device_uuid=device_uuid,
+                pc_id=pc_id,
+                online=previous_device.online if previous_device else False,
+                status_since=(
+                    previous_device.status_since
+                    if previous_device
+                    else time.time()
+                ),
+            )
+            if device != previous_device:
+                self._publish_device(device)
             previous = self.sessions.get(device_uuid)
             self.sessions[device_uuid] = session
             logger.info("Device %s connected", pc_id)
@@ -274,6 +344,16 @@ class TeacherServer:
                 if not session.online:
                     session.online = True
                     logger.info("Device %s is online", pc_id)
+                    current_device = self.devices[device_uuid]
+                    if not current_device.online:
+                        self._publish_device(
+                            DeviceState(
+                                device_uuid=device_uuid,
+                                pc_id=pc_id,
+                                online=True,
+                                status_since=time.time(),
+                            ),
+                        )
                 session.send_seq += 1
                 await connection.send(
                     self._heartbeat_ack(
@@ -295,6 +375,16 @@ class TeacherServer:
             ) is session:
                 del self.sessions[session.device_uuid]
                 logger.info("Device %s is offline", session.pc_id)
+                device = self.devices[session.device_uuid]
+                if session.online and device.online:
+                    self._publish_device(
+                        DeviceState(
+                            device_uuid=session.device_uuid,
+                            pc_id=session.pc_id,
+                            online=False,
+                            status_since=time.time(),
+                        ),
+                    )
 
     def _signed_message(
         self,

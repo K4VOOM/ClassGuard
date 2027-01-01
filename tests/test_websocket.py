@@ -91,16 +91,24 @@ class TeacherServerTests(unittest.IsolatedAsyncioTestCase):
             agent_public_keys_dir=self.agent_keys_dir,
         )
 
-    async def _handshake(self, connection):
+    async def _handshake(
+        self,
+        connection,
+        *,
+        device_uuid: str = DEVICE_UUID,
+        private_key=None,
+        pc_id: str = "PC_1",
+    ):
+        private_key = private_key or self.agent_private_key
         client_nonce = secrets.token_hex(32)
         hello = _signed_message(
-            self.agent_private_key,
+            private_key,
             "HELLO",
-            DEVICE_UUID,
+            device_uuid,
             TEACHER_ID,
             {
-                "device_uuid": DEVICE_UUID,
-                "pc_id": "PC_1",
+                "device_uuid": device_uuid,
+                "pc_id": pc_id,
                 "client_nonce": client_nonce,
                 "channel": "main",
             },
@@ -111,13 +119,13 @@ class TeacherServerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ack["type"], "HELLO_ACK")
         self.assertEqual(ack["v"], "1")
         self.assertEqual(ack["from"], TEACHER_ID)
-        self.assertEqual(ack["to"], DEVICE_UUID)
+        self.assertEqual(ack["to"], device_uuid)
         server_nonce = ack["payload"]["server_nonce"]
         self.assertEqual(ack["payload"]["client_nonce"], client_nonce)
         confirm = _signed_message(
-            self.agent_private_key,
+            private_key,
             "HELLO_CONFIRM",
-            DEVICE_UUID,
+            device_uuid,
             TEACHER_ID,
             {
                 "client_nonce": client_nonce,
@@ -127,8 +135,8 @@ class TeacherServerTests(unittest.IsolatedAsyncioTestCase):
         await connection.send(confirm)
         await self._wait_until(
             lambda: (
-                DEVICE_UUID in self.server.sessions
-                and self.server.sessions[DEVICE_UUID].connection.remote_address
+                    device_uuid in self.server.sessions
+                    and self.server.sessions[device_uuid].connection.remote_address
                 == connection.local_address
             ),
         )
@@ -143,12 +151,15 @@ class TeacherServerTests(unittest.IsolatedAsyncioTestCase):
         conn_id: str,
         *,
         seq: int = 1,
+        device_uuid: str = DEVICE_UUID,
+        private_key=None,
     ) -> dict:
+        private_key = private_key or self.agent_private_key
         await connection.send(
             _signed_message(
-                self.agent_private_key,
+                private_key,
                 "HEARTBEAT",
-                DEVICE_UUID,
+                device_uuid,
                 TEACHER_ID,
                 {"status": "online", "in_session": False},
                 conn_id=conn_id,
@@ -156,6 +167,127 @@ class TeacherServerTests(unittest.IsolatedAsyncioTestCase):
             ),
         )
         return json.loads(await asyncio.wait_for(connection.recv(), timeout=1))
+
+    async def _drain_server_events(self) -> None:
+        while not self.server.events.empty():
+            self.server.events.get_nowait()
+
+    async def test_snapshot_loads_known_devices_as_offline(self) -> None:
+        await self.server.request_snapshot()
+
+        event = self.server.events.get_nowait()
+
+        self.assertEqual(event.kind, "snapshot")
+        self.assertEqual(
+            event.devices,
+            (
+                self.server.devices[DEVICE_UUID],
+            ),
+        )
+        self.assertEqual(event.devices[0].device_uuid, DEVICE_UUID)
+        self.assertIsNone(event.devices[0].pc_id)
+        self.assertFalse(event.devices[0].online)
+        self.assertGreater(event.devices[0].status_since, 0)
+
+    async def test_corrupt_public_keys_are_skipped_when_loading_devices(self) -> None:
+        (self.agent_keys_dir / "not-a-uuid.pub").write_bytes(b"bad")
+        (self.agent_keys_dir / f"{uuid4()}.pub").write_bytes(b"bad")
+
+        with self.assertLogs("classguard.teacher.server", level="WARNING") as logs:
+            server = self._make_server()
+
+        self.assertEqual(set(server.devices), {DEVICE_UUID})
+        self.assertEqual(len(logs.records), 2)
+
+    async def test_device_status_events_follow_valid_heartbeat_and_disconnect(
+        self,
+    ) -> None:
+        connection = await connect(f"ws://127.0.0.1:{self.server.port}")
+        _, _, conn_id = await self._handshake(connection)
+        await self._drain_server_events()
+
+        heartbeat_ack = await self._heartbeat(connection, conn_id)
+        self.assertEqual(heartbeat_ack["type"], "HEARTBEAT_ACK")
+        online_event = self.server.events.get_nowait()
+        self.assertEqual(online_event.kind, "device")
+        self.assertTrue(online_event.device.online)
+        self.assertEqual(online_event.device.device_uuid, DEVICE_UUID)
+        self.assertEqual(online_event.device.pc_id, "PC_1")
+        self.assertGreater(online_event.device.status_since, 0)
+        self.assertTrue(self.server.events.empty())
+
+        await connection.close()
+        await self._wait_until(lambda: DEVICE_UUID not in self.server.sessions)
+        offline_event = self.server.events.get_nowait()
+        self.assertEqual(offline_event.kind, "device")
+        self.assertFalse(offline_event.device.online)
+        self.assertEqual(offline_event.device.device_uuid, DEVICE_UUID)
+        self.assertGreaterEqual(
+            offline_event.device.status_since,
+            online_event.device.status_since,
+        )
+        self.assertTrue(self.server.events.empty())
+
+    async def test_replaced_session_does_not_emit_stale_offline_event(self) -> None:
+        first = await connect(f"ws://127.0.0.1:{self.server.port}")
+        await self._handshake(first)
+        first_ack = await self._heartbeat(
+            first,
+            self.server.sessions[DEVICE_UUID].conn_id,
+        )
+        self.assertEqual(first_ack["type"], "HEARTBEAT_ACK")
+        await self._drain_server_events()
+
+        second = await connect(f"ws://127.0.0.1:{self.server.port}")
+        await self._handshake(second)
+        await asyncio.wait_for(first.wait_closed(), timeout=1)
+        self.assertTrue(self.server.events.empty())
+
+        second_ack = await self._heartbeat(
+            second,
+            self.server.sessions[DEVICE_UUID].conn_id,
+        )
+        self.assertEqual(second_ack["type"], "HEARTBEAT_ACK")
+        self.assertTrue(self.server.events.empty())
+        self.assertTrue(self.server.devices[DEVICE_UUID].online)
+
+        await second.close()
+        await self._wait_until(lambda: DEVICE_UUID not in self.server.sessions)
+        offline_event = self.server.events.get_nowait()
+        self.assertFalse(offline_event.device.online)
+
+    async def test_newly_added_key_appears_after_first_connection(self) -> None:
+        device_uuid = str(uuid4())
+        agent_private_key, agent_public_key = generate_key_pair()
+        (self.agent_keys_dir / f"{device_uuid}.pub").write_bytes(
+            public_key_bytes(agent_public_key),
+        )
+        connection = await connect(f"ws://127.0.0.1:{self.server.port}")
+
+        await self._handshake(
+            connection,
+            device_uuid=device_uuid,
+            private_key=agent_private_key,
+            pc_id="PC_new",
+        )
+
+        event = self.server.events.get_nowait()
+        self.assertEqual(event.kind, "device")
+        self.assertEqual(event.device.device_uuid, device_uuid)
+        self.assertEqual(event.device.pc_id, "PC_new")
+        self.assertFalse(event.device.online)
+
+        await self._heartbeat(
+            connection,
+            self.server.sessions[device_uuid].conn_id,
+            device_uuid=device_uuid,
+            private_key=agent_private_key,
+        )
+        online_event = self.server.events.get_nowait()
+        self.assertEqual(online_event.device.device_uuid, device_uuid)
+        self.assertTrue(online_event.device.online)
+        await connection.close()
+        await self._wait_until(lambda: device_uuid not in self.server.sessions)
 
     async def test_duplicate_device_replaces_only_after_confirm(self) -> None:
         first = await connect(f"ws://127.0.0.1:{self.server.port}")
