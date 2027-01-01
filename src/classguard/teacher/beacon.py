@@ -77,7 +77,7 @@ class BeaconBroadcaster:
         destination = (self.broadcast_address, DISCOVERY_PORT)
         try:
             logger.info(
-                "Надсилаю маяки вчителя %s на %s:%d",
+                "Broadcasting teacher %s beacons to %s:%d",
                 self.teacher_id,
                 self.broadcast_address,
                 DISCOVERY_PORT,
@@ -123,7 +123,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     try:
         asyncio.run(broadcaster.run())
     except KeyboardInterrupt:
-        logger.info("Зупинив надсилання маяків")
+        logger.info("Stopped discovery beacon broadcaster")
 
 
 if __name__ == "__main__":

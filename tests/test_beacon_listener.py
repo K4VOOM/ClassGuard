@@ -56,13 +56,17 @@ class TeacherListenerTests(unittest.TestCase):
         changed_port = {**first, "ws_port": 8766}
         changed_ip = {**changed_port, "ip": "192.168.1.11"}
 
-        with patch("classguard.agent.listener.logger.info") as log_info:
+        with (
+            patch("classguard.agent.listener.logger.info") as log_info,
+            patch("classguard.agent.listener.logger.debug") as log_debug,
+        ):
             new_teacher = listener._remember_teacher(first, 1.0)
             unchanged_teacher = listener._remember_teacher(same_endpoint, 2.0)
             changed_port_teacher = listener._remember_teacher(changed_port, 3.0)
             changed_ip_teacher = listener._remember_teacher(changed_ip, 4.0)
 
-        self.assertEqual(log_info.call_count, 3)
+        self.assertEqual(log_info.call_count, 1)
+        self.assertEqual(log_debug.call_count, 2)
         self.assertIsNotNone(new_teacher)
         self.assertIsNone(unchanged_teacher)
         self.assertIsNotNone(changed_port_teacher)

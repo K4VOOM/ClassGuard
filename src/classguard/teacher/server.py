@@ -114,7 +114,7 @@ class TeacherServer:
                     recipient=self.teacher_id,
                 )
             ):
-                logger.warning("Відхилив WebSocket без коректного HELLO")
+                logger.warning("Rejected WebSocket without valid HELLO")
                 await connection.close(code=4000, reason="Invalid HELLO")
                 return
 
@@ -144,7 +144,7 @@ class TeacherServer:
                 agent_public_key = load_public_key(agent_key_path.read_bytes())
             except (OSError, ValueError) as exc:
                 logger.warning(
-                    "Немає коректного публічного ключа для ПК %s: %s",
+                    "No valid public key for device %s: %s",
                     device_uuid,
                     exc,
                 )
@@ -156,7 +156,10 @@ class TeacherServer:
                 agent_public_key,
                 expected_key_id=key_id(agent_public_key),
             ):
-                logger.warning("Відхилив HELLO з недійсним підписом від %s", device_uuid)
+                logger.warning(
+                    "Rejected HELLO with invalid signature from %s",
+                    device_uuid,
+                )
                 await connection.close(code=4001, reason="Invalid HELLO signature")
                 return
 
@@ -203,7 +206,7 @@ class TeacherServer:
                 or confirm_payload.get("client_nonce") != client_nonce
                 or confirm_payload.get("server_nonce") != server_nonce
             ):
-                logger.warning("Відхилив HELLO_CONFIRM від ПК %s", device_uuid)
+                logger.warning("Rejected HELLO_CONFIRM from device %s", device_uuid)
                 await connection.close(code=4001, reason="Invalid HELLO_CONFIRM")
                 return
 
@@ -220,7 +223,7 @@ class TeacherServer:
             )
             previous = self.sessions.get(device_uuid)
             self.sessions[device_uuid] = session
-            logger.info("ПК %s підключився", pc_id)
+            logger.info("Device %s connected", pc_id)
             if previous is not None and previous.connection is not connection:
                 await previous.connection.close(
                     code=4001,
@@ -260,7 +263,7 @@ class TeacherServer:
                     or not isinstance(heartbeat_payload, dict)
                 ):
                     logger.warning(
-                        "ПК %s надіслав некоректний HEARTBEAT",
+                        "Device %s sent invalid HEARTBEAT",
                         session.pc_id,
                     )
                     await connection.close(code=4002, reason="Invalid HEARTBEAT")
@@ -270,7 +273,7 @@ class TeacherServer:
                 session.last_heartbeat = time.monotonic()
                 if not session.online:
                     session.online = True
-                    logger.info("ПК %s онлайн", pc_id)
+                    logger.info("Device %s is online", pc_id)
                 session.send_seq += 1
                 await connection.send(
                     self._heartbeat_ack(
@@ -284,14 +287,14 @@ class TeacherServer:
         except TimeoutError:
             await connection.close(code=4003, reason="Heartbeat timeout")
         except ValueError as exc:
-            logger.warning("Некоректне повідомлення від агента: %s", exc)
+            logger.warning("Invalid message from agent: %s", exc)
             await connection.close(code=4002, reason="Invalid message")
         finally:
             if session is not None and self.sessions.get(
                 session.device_uuid,
             ) is session:
                 del self.sessions[session.device_uuid]
-                logger.info("ПК %s офлайн", session.pc_id)
+                logger.info("Device %s is offline", session.pc_id)
 
     def _signed_message(
         self,
@@ -403,7 +406,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             ),
         )
     except KeyboardInterrupt:
-        logger.info("Зупинив сервер учителя")
+        logger.info("Stopped teacher server")
 
 
 if __name__ == "__main__":

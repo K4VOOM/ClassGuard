@@ -143,7 +143,7 @@ class AgentClient:
 
                 session, teacher = connection_result
                 logger.info(
-                    "Підключився до вчителя %s за адресою %s:%d",
+                    "Connected to teacher %s at %s:%d",
                     teacher.teacher_id,
                     teacher.ip,
                     teacher.ws_port,
@@ -161,7 +161,7 @@ class AgentClient:
                         WebSocketException,
                 ) as exc:
                     logger.warning(
-                        "Зв'язок із учителем %s втрачено: %s",
+                        "Connection to teacher %s lost: %s",
                         teacher.teacher_id,
                         exc,
                     )
@@ -177,7 +177,7 @@ class AgentClient:
             teacher = await self.beacons.get()
             if self.teacher_id is not None and teacher.teacher_id != self.teacher_id:
                 logger.debug(
-                    "Ігнорую маяк учителя %s; закріплений учитель %s",
+                    "Ignoring beacon from teacher %s; pinned teacher is %s",
                     teacher.teacher_id,
                     self.teacher_id,
                 )
@@ -259,7 +259,7 @@ class AgentClient:
         except (OSError, TimeoutError, ValueError, WebSocketException) as exc:
             if pending is not None:
                 self.candidates.defer_after_hello_ack(pending.teacher)
-            logger.info("Спроба підключення до вчителя не вдалася: %s", exc)
+            logger.info("Teacher connection attempt failed: %s", exc)
             return None
         finally:
             if pending is not None:
@@ -291,7 +291,7 @@ class AgentClient:
                             ValueError,
                             WebSocketException,
                     ) as exc:
-                        logger.debug("Кандидат не пройшов HELLO: %s", exc)
+                        logger.debug("Candidate failed HELLO: %s", exc)
                         continue
                     winner = candidate
                     winner_task = task
@@ -647,7 +647,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             ),
         )
     except KeyboardInterrupt:
-        logger.info("Зупинив агента")
+        logger.info("Stopped agent")
 
 
 if __name__ == "__main__":

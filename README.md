@@ -72,9 +72,31 @@ $agentKeyDir = "$env:LOCALAPPDATA\ClassGuard\keys\agent"
 python -m classguard.core.keygen agent --output-dir "$agentKeyDir" --device-uuid $deviceId
 ```
 
-Скопіюйте лише `teacher_public.raw` з учителя до теки агента як
-`$agentKeyDir\teacher_public.raw`, а `<device_uuid>.pub` з агента до теки вчителя
-`$agentPublicDir\<device_uuid>.pub`. **Приватні PEM-файли не копіюйте.** Генератор не перезаписує наявні файли.
+Передайте лише публічні файли через USB-диск або загальну теку. Створіть на обох ноутбуках окрему тимчасову
+теку:
+
+```powershell
+$transferDir = "$env:USERPROFILE\Documents\ClassGuard-transfer"
+New-Item -ItemType Directory -Force "$transferDir" | Out-Null
+```
+
+На ноутбуці вчителя:
+
+```powershell
+Copy-Item "$teacherKeyDir\teacher_public.raw" "$transferDir\"
+Copy-Item "$transferDir\*.pub" "$agentPublicDir\"
+```
+
+На ноутбуці учня:
+
+```powershell
+Copy-Item "$transferDir\teacher_public.raw" "$agentKeyDir\"
+Copy-Item "$agentKeyDir\$deviceId.pub" "$transferDir\"
+```
+
+Завантажте `teacher_public.raw` у `$agentKeyDir\teacher_public.raw` і `<UUID>.pub` у
+`$agentPublicDir\<UUID>.pub`. У назві публічного файлу є `.pub`, але сам UUID у змінній `$deviceId` містить
+лише GUID без `.pub`. **Приватні PEM-файли не копіюйте.** Генератор не перезаписує наявні файли.
 На кожному учнівському ноутбуці створюйте окремий UUID і запишіть його. Якщо хочете запускати агента без
 `--device-uuid`, замініть рядок `[guid]::NewGuid().ToString()` до запуску генератора на:
 
@@ -94,7 +116,7 @@ $deviceId = (python -c "from classguard.agent.client import load_or_create_devic
 Замініть шляхи на свої provision-овані файли та використайте той самий UUID, для якого вчитель має `<device_uuid>.pub`:
 
 ```powershell
-$deviceId = Read-Host "Введіть записаний UUID"
+$deviceId = ([guid]::Parse(((Read-Host "Введіть записаний UUID без суфікса .pub").Trim() -replace "\.pub$", "")).ToString()
 $agentKeyDir = "$env:LOCALAPPDATA\ClassGuard\keys\agent"
 python -m classguard.agent.client --teacher-id t1 --device-uuid $deviceId `
   --private-key "$agentKeyDir\agent_private.pem" `

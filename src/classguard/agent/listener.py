@@ -138,7 +138,7 @@ class TeacherListener:
                 break
 
         logger.info(
-            "Слухаю маяки на %s:%d",
+            "Listening for beacons on %s:%d",
             self.bind_host,
             DISCOVERY_PORT,
         )
@@ -183,15 +183,15 @@ class TeacherListener:
 
         if previous is None:
             logger.info(
-                "Знайшов учителя %s за адресою %s:%d",
+                "Found teacher %s at %s:%d",
                 teacher.teacher_id,
                 teacher.ip,
                 teacher.ws_port,
             )
             return teacher
         elif (previous.ip, previous.ws_port) != (teacher.ip, teacher.ws_port):
-            logger.info(
-                "Адреса вчителя %s змінилася: було %s:%d, стало %s:%d",
+            logger.debug(
+                "Teacher %s address changed: %s:%d -> %s:%d",
                 teacher.teacher_id,
                 previous.ip,
                 previous.ws_port,
@@ -210,7 +210,7 @@ class TeacherListener:
         ]
         for teacher_id in expired_ids:
             del self.teachers[teacher_id]
-            logger.info("Маяк учителя %s зник", teacher_id)
+            logger.info("Teacher beacon %s expired", teacher_id)
 
 
 def main(argv: Sequence[str] | None = None) -> None:
@@ -240,7 +240,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     try:
         asyncio.run(listener.run())
     except KeyboardInterrupt:
-        logger.info("Зупинив пошук маяків")
+        logger.info("Stopped beacon listener")
 
 
 if __name__ == "__main__":
