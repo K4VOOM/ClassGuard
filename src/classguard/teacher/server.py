@@ -60,7 +60,7 @@ class DeviceState:
     device_uuid: str
     pc_id: str | None
     online: bool
-    status_since: float
+    status_since: float | None
 
 
 @dataclass(frozen=True)
@@ -108,8 +108,7 @@ class TeacherServer:
             await server.wait_closed()
 
     def _load_known_devices(self) -> dict[str, DeviceState]:
-        devices = {}
-        now = time.time()
+        devices: dict[str, DeviceState] = {}
         for key_path in sorted(self.agent_public_keys_dir.glob("*.pub")):
             device_uuid = key_path.stem
             try:
@@ -127,11 +126,11 @@ class TeacherServer:
                 device_uuid=device_uuid,
                 pc_id=None,
                 online=False,
-                status_since=now,
+                status_since=None,
             )
         return devices
 
-    async def request_snapshot(self) -> None:
+    def request_snapshot(self) -> None:
         self.events.put_nowait(
             ServerEvent(
                 kind="snapshot",
@@ -286,7 +285,7 @@ class TeacherServer:
                 status_since=(
                     previous_device.status_since
                     if previous_device
-                    else time.time()
+                    else None
                 ),
             )
             if device != previous_device:
@@ -376,7 +375,7 @@ class TeacherServer:
                 del self.sessions[session.device_uuid]
                 logger.info("Device %s is offline", session.pc_id)
                 device = self.devices[session.device_uuid]
-                if session.online and device.online:
+                if device.online:
                     self._publish_device(
                         DeviceState(
                             device_uuid=session.device_uuid,

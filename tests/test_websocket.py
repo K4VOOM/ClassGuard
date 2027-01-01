@@ -173,7 +173,7 @@ class TeacherServerTests(unittest.IsolatedAsyncioTestCase):
             self.server.events.get_nowait()
 
     async def test_snapshot_loads_known_devices_as_offline(self) -> None:
-        await self.server.request_snapshot()
+        self.server.request_snapshot()
 
         event = self.server.events.get_nowait()
 
@@ -187,7 +187,7 @@ class TeacherServerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(event.devices[0].device_uuid, DEVICE_UUID)
         self.assertIsNone(event.devices[0].pc_id)
         self.assertFalse(event.devices[0].online)
-        self.assertGreater(event.devices[0].status_since, 0)
+        self.assertIsNone(event.devices[0].status_since)
 
     async def test_corrupt_public_keys_are_skipped_when_loading_devices(self) -> None:
         (self.agent_keys_dir / "not-a-uuid.pub").write_bytes(b"bad")
@@ -254,6 +254,34 @@ class TeacherServerTests(unittest.IsolatedAsyncioTestCase):
         await second.close()
         await self._wait_until(lambda: DEVICE_UUID not in self.server.sessions)
         offline_event = self.server.events.get_nowait()
+        self.assertFalse(offline_event.device.online)
+
+    async def test_replacement_disconnect_before_heartbeat_marks_device_offline(
+        self,
+    ) -> None:
+        first = await connect(f"ws://127.0.0.1:{self.server.port}")
+        await self._handshake(first)
+        first_ack = await self._heartbeat(
+            first,
+            self.server.sessions[DEVICE_UUID].conn_id,
+        )
+        self.assertEqual(first_ack["type"], "HEARTBEAT_ACK")
+        self.assertTrue(self.server.devices[DEVICE_UUID].online)
+        await self._drain_server_events()
+
+        replacement = await connect(f"ws://127.0.0.1:{self.server.port}")
+        await self._handshake(replacement)
+        await asyncio.wait_for(first.wait_closed(), timeout=1)
+        self.assertEqual(
+            self.server.sessions[DEVICE_UUID].connection.remote_address,
+            replacement.local_address,
+        )
+        await replacement.close()
+        await self._wait_until(lambda: DEVICE_UUID not in self.server.sessions)
+
+        self.assertFalse(self.server.devices[DEVICE_UUID].online)
+        offline_event = self.server.events.get_nowait()
+        self.assertEqual(offline_event.kind, "device")
         self.assertFalse(offline_event.device.online)
 
     async def test_newly_added_key_appears_after_first_connection(self) -> None:
