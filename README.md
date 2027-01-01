@@ -116,7 +116,7 @@ $deviceId = (python -c "from classguard.agent.client import load_or_create_devic
 Замініть шляхи на свої provision-овані файли та використайте той самий UUID, для якого вчитель має `<device_uuid>.pub`:
 
 ```powershell
-$deviceId = ([guid]::Parse(((Read-Host "Введіть записаний UUID без суфікса .pub").Trim() -replace "\.pub$", "")).ToString()
+$deviceId = [guid]::Parse(((Read-Host "Введіть записаний UUID без суфікса .pub").Trim() -replace "\.pub$", "")).ToString()
 $agentKeyDir = "$env:LOCALAPPDATA\ClassGuard\keys\agent"
 python -m classguard.agent.client --teacher-id t1 --device-uuid $deviceId `
   --private-key "$agentKeyDir\agent_private.pem" `
