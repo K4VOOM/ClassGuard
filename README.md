@@ -35,10 +35,23 @@ cd ClassGuard
 py -m venv .venv
 Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 .\.venv\Scripts\Activate.ps1
-python -m pip install -e .
 ```
 
 `Set-ExecutionPolicy` діє лише в поточному вікні PowerShell.
+
+На ноутбуці вчителя встановіть проєкт разом із залежностями GUI з кореня репозиторію:
+
+```powershell
+pip install -e ".[teacher]"
+```
+
+На ноутбуці учня GUI не потрібен. Виконайте команду з теки `src`, щоб `..` вказував на корінь репозиторію:
+
+```powershell
+cd src
+pip install -e ..
+cd ..
+```
 
 У новому вікні PowerShell:
 
@@ -53,6 +66,9 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 ```powershell
 git pull
 ```
+
+Після оновлення вчитель має повторити `pip install -e ".[teacher]"` з кореня репозиторію, а учень має повторити
+`pip install -e ..` з теки `src`, щоб встановити нові залежності, якщо вони з'явилися.
 
 ### 3. Підготувати ключі
 
@@ -130,24 +146,39 @@ python -m classguard.agent.client --teacher-id t1 --device-uuid $deviceId `
 
 ### 5. Ноутбук «вчитель»
 
+Створіть конфігурацію вчителя. За замовчуванням вікно читає її з
+`%LOCALAPPDATA%\ClassGuard\teacher.json`:
+
 ```powershell
 $teacherKeyDir = "$env:LOCALAPPDATA\ClassGuard\keys\teacher"
 $agentPublicDir = "$env:LOCALAPPDATA\ClassGuard\keys\agents"
-python -m classguard.teacher.server --teacher-id t1 --ws-port 8765 `
-  --private-key "$teacherKeyDir\teacher_private.pem" `
-  --agent-public-keys-dir "$agentPublicDir"
+$configDir = "$env:LOCALAPPDATA\ClassGuard"
+New-Item -ItemType Directory -Force "$configDir" | Out-Null
+$config = @{
+  teacher_id = "t1"
+  ws_port = 8765
+  private_key_path = "$teacherKeyDir\teacher_private.pem"
+  agent_public_keys_dir = $agentPublicDir
+}
+$config | ConvertTo-Json | Set-Content -Encoding UTF8 "$configDir\teacher.json"
 ```
 
-Сервер учителя одночасно надсилає UDP-маяки й приймає WebSocket-з'єднання. Якщо Windows запитає про брандмауер,
-дозвольте доступ у **приватній** мережі. WebSocket використовує підписане рукостискання й підписані HEARTBEAT/ACK; без
-ключів або при невідповідному підписі з'єднання відхиляється.
+Запустіть вікно вчителя:
+
+```powershell
+python -m classguard.teacher.ui
+```
+
+Вікно запускає сервер WebSocket і UDP-маяки та показує відомі пристрої. Якщо Windows запитає про брандмауер, дозвольте
+доступ у **приватній** мережі. WebSocket використовує підписане рукостискання й підписані HEARTBEAT/ACK; без ключів або
+при невідповідному підписі з'єднання відхиляється.
 
 ### 6. Що має статися
 
-1. На «учні» з'явиться `Знайшов учителя t1 за адресою ...`, потім `Підключився до вчителя`.
-2. На «вчителі» з'явиться повідомлення про підключення ПК, а потім heartbeat підтверджуватиме, що він онлайн.
-3. Зупиніть сервер учителя клавішами `Ctrl+C`. Агент продовжить спроби підключення, не зупиняючи слухач.
-4. Запустіть сервер учителя знову: агент має підключитися автоматично, навіть якщо адреса не змінилася.
+1. На учнівському ноутбуці з'являться логи `Found teacher t1 at ...` і `Connected to teacher t1 ...`.
+2. У вікні вчителя пристрій перейде в стан «У мережі» після першого валідного heartbeat.
+3. Закрийте вікно вчителя. Агент продовжить пошук і спроби підключення.
+4. Запустіть вікно вчителя знову: агент має підключитися автоматично, навіть якщо адреса не змінилася.
 
 ## Якщо «учень» не знаходить учителя
 
@@ -160,8 +191,16 @@ ipconfig
 Якщо маска `255.255.255.0`, замініть в адресі IPv4 останнє число на `255`. Наприклад, для `192.168.1.34`:
 
 ```powershell
-python -m classguard.teacher.server --teacher-id t1 --ws-port 8765 --broadcast-address 192.168.1.255
+$teacherKeyDir = "$env:LOCALAPPDATA\ClassGuard\keys\teacher"
+$agentPublicDir = "$env:LOCALAPPDATA\ClassGuard\keys\agents"
+python -m classguard.teacher.server --teacher-id t1 --ws-port 8765 `
+  --private-key "$teacherKeyDir\teacher_private.pem" `
+  --agent-public-keys-dir "$agentPublicDir" `
+  --broadcast-address 192.168.1.255
 ```
+
+Ця команда запускає сервер без вікна й потрібна лише для перевірки іншої broadcast-адреси. Для звичайної роботи
+запускайте `python -m classguard.teacher.ui`.
 
 Перевірте також, чи бачать ноутбуки один одного (`IP_УЧНЯ` замініть на адресу «учня»):
 
