@@ -137,6 +137,32 @@ class TeacherServerThreadTests(unittest.TestCase):
         self.assertIsNone(stopped.reason)
         self.assertTrue(runner.events.empty())
 
+    def test_startup_timeout_reports_timeout_error_and_terminates_thread(self) -> None:
+        class SlowStartingBeacon:
+            def __init__(self, *_args, **_kwargs) -> None:
+                self.started = asyncio.Event()
+
+            async def run(self) -> None:
+                await asyncio.Future()
+
+        with (
+            patch(
+                "classguard.teacher.runner.BeaconBroadcaster",
+                SlowStartingBeacon,
+            ),
+            patch("classguard.teacher.runner.logger.error") as log_error,
+        ):
+            runner = self._runner(startup_timeout=0.02)
+            runner.start()
+            failed = self._next_event(runner)
+            runner.join(3)
+
+        self.assertEqual(failed.kind, "start_failed")
+        self.assertEqual(failed.reason, "TimeoutError")
+        log_error.assert_called_once()
+        self.assertFalse(runner.is_alive)
+        self.assertTrue(runner.events.empty())
+
     def test_beacon_failure_after_start_reports_reason_and_stops_thread(self) -> None:
         class FailingBeacon:
             def __init__(self, *_args, **_kwargs) -> None:
