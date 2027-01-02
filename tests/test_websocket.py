@@ -27,7 +27,8 @@ from classguard.core.crypto import (
     verify_envelope,
 )
 from classguard.core.protocol import make_envelope
-from classguard.teacher.server import TeacherServer
+from classguard.lesson import LessonState
+from classguard.teacher.server import ClientSession, TeacherServer
 
 TEACHER_ID = "teacher-1"
 DEVICE_UUID = "2c9198dd-3c72-4fb9-93cf-663b385ed7e4"
@@ -115,6 +116,7 @@ class TeacherServerTests(unittest.IsolatedAsyncioTestCase):
         )
         await connection.send(hello)
         ack = json.loads(await asyncio.wait_for(connection.recv(), timeout=1))
+        self.last_hello_ack = ack
         self.assertTrue(verify_envelope(ack, self.teacher_public_key))
         self.assertEqual(ack["type"], "HELLO_ACK")
         self.assertEqual(ack["v"], "1")
@@ -427,10 +429,10 @@ class TeacherServerTests(unittest.IsolatedAsyncioTestCase):
         await connection.send(
             _signed_message(
                 self.agent_private_key,
-                "CMD_ACK",
+                "SESSION_START",
                 DEVICE_UUID,
                 TEACHER_ID,
-                {"ref_msg_id": str(uuid4())},
+                {"session_id": str(uuid4()), "max_duration_sec": 60},
                 conn_id=conn_id,
                 seq=1,
             ),
@@ -438,6 +440,111 @@ class TeacherServerTests(unittest.IsolatedAsyncioTestCase):
 
         await asyncio.wait_for(connection.wait_closed(), timeout=1)
         await self._wait_until(lambda: DEVICE_UUID not in self.server.sessions)
+
+    async def test_lesson_state_is_advertised_and_resumed_after_handshake(self) -> None:
+        lesson_id = self.server.start_lesson((DEVICE_UUID,), 60)
+        while not self.server.events.empty():
+            self.server.events.get_nowait()
+
+        connection = await connect(f"ws://127.0.0.1:{self.server.port}")
+        _, _, conn_id = await self._handshake(connection)
+
+        self.assertTrue(self.last_hello_ack["payload"]["in_session"])
+        self.assertEqual(self.last_hello_ack["payload"]["session_id"], lesson_id)
+        heartbeat_ack = await self._heartbeat(connection, conn_id, seq=1)
+        self.assertEqual(heartbeat_ack["type"], "HEARTBEAT_ACK")
+        command = json.loads(await asyncio.wait_for(connection.recv(), timeout=1))
+        self.assertEqual(command["type"], "SESSION_START")
+        self.assertEqual(command["payload"]["session_id"], lesson_id)
+        self.assertGreaterEqual(command["payload"]["max_duration_sec"], 1)
+        self.assertLessEqual(command["payload"]["max_duration_sec"], 60)
+
+        await connection.send(
+            _signed_message(
+                self.agent_private_key,
+                "CMD_ACK",
+                DEVICE_UUID,
+                TEACHER_ID,
+                {"ref_msg_id": command["msg_id"], "detail": "started"},
+                conn_id=conn_id,
+                seq=2,
+            ),
+        )
+        await self._wait_until(lambda: not self.server.pending_commands)
+        events = []
+        while not self.server.events.empty():
+            events.append(self.server.events.get_nowait())
+        result = next(event for event in events if event.kind == "command_result")
+        self.assertEqual(result.kind, "command_result")
+        self.assertEqual(result.command_result.status, "acknowledged")
+        self.assertEqual(result.command_result.msg_id, command["msg_id"])
+
+    async def test_unanswered_command_is_reported_after_timeout(self) -> None:
+        class RecordingConnection:
+            def __init__(self) -> None:
+                self.sent: list[str] = []
+
+            async def send(self, message: str) -> None:
+                self.sent.append(message)
+
+        websocket = RecordingConnection()
+        session = ClientSession(
+            connection=websocket,
+            device_uuid=DEVICE_UUID,
+            pc_id="PC_1",
+            agent_public_key=self.agent_public_key,
+            conn_id="test-conn",
+            last_heartbeat=time.monotonic(),
+        )
+        with patch(
+                "classguard.teacher.server.COMMAND_RESPONSE_TIMEOUT_SECONDS",
+                0.01,
+        ):
+            msg_id = await self.server._send_session_command(
+                session,
+                "SESSION_END",
+                {"session_id": "lesson-1", "reason": "teacher_ended"},
+            )
+            await asyncio.sleep(0.02)
+
+        sent = json.loads(websocket.sent[0])
+        self.assertEqual(sent["msg_id"], msg_id)
+        result = self.server.events.get_nowait()
+        self.assertEqual(result.kind, "command_result")
+        self.assertEqual(result.command_result.device_uuid, DEVICE_UUID)
+        self.assertEqual(result.command_result.msg_id, msg_id)
+        self.assertEqual(result.command_result.status, "no_response")
+
+    async def test_lesson_start_is_not_sent_with_less_than_one_second_left(
+        self,
+    ) -> None:
+        class RecordingConnection:
+            def __init__(self) -> None:
+                self.sent: list[str] = []
+
+            async def send(self, message: str) -> None:
+                self.sent.append(message)
+
+        now = [100.0]
+        self.server.lesson = LessonState(lambda: now[0])
+        session_id = str(uuid4())
+        self.server.lesson.start(session_id, 2)
+        self.server.lesson_devices = frozenset((DEVICE_UUID,))
+        now[0] += 1.1
+        websocket = RecordingConnection()
+        session = ClientSession(
+            connection=websocket,
+            device_uuid=DEVICE_UUID,
+            pc_id="PC_1",
+            agent_public_key=self.agent_public_key,
+            conn_id="test-conn",
+            last_heartbeat=time.monotonic(),
+        )
+
+        await self.server._send_lesson_start(session, session_id)
+
+        self.assertEqual(websocket.sent, [])
+        self.assertFalse(self.server.pending_commands)
 
     async def test_heartbeat_timeout_marks_device_offline(self) -> None:
         self.server_task.cancel()
@@ -552,6 +659,8 @@ class TeacherServerTests(unittest.IsolatedAsyncioTestCase):
                     {
                         "client_nonce": hello["payload"]["client_nonce"],
                         "server_nonce": secrets.token_hex(32),
+                        "in_session": False,
+                        "session_id": None,
                     },
                 ),
             )
@@ -727,6 +836,8 @@ class AgentClientTests(unittest.IsolatedAsyncioTestCase):
                             {
                                 "client_nonce": message["payload"]["client_nonce"],
                                 "server_nonce": secrets.token_hex(32),
+                                "in_session": False,
+                                "session_id": None,
                             },
                         ),
                     )
@@ -820,6 +931,8 @@ class AgentClientTests(unittest.IsolatedAsyncioTestCase):
                         {
                             "client_nonce": message["payload"]["client_nonce"],
                             "server_nonce": secrets.token_hex(32),
+                            "in_session": False,
+                            "session_id": None,
                         },
                     )
                     if hello_count == 2:
@@ -950,6 +1063,8 @@ class AgentClientTests(unittest.IsolatedAsyncioTestCase):
                         {
                             "client_nonce": message["payload"]["client_nonce"],
                             "server_nonce": secrets.token_hex(32),
+                            "in_session": False,
+                            "session_id": None,
                         },
                     )
                     if hello_count == 2:
@@ -1039,6 +1154,8 @@ class AgentClientTests(unittest.IsolatedAsyncioTestCase):
                         {
                             "client_nonce": message["payload"]["client_nonce"],
                             "server_nonce": secrets.token_hex(32),
+                            "in_session": False,
+                            "session_id": None,
                         },
                     )
 
@@ -1298,6 +1415,69 @@ class AgentClientTests(unittest.IsolatedAsyncioTestCase):
                     )
                 self.assertIsNone(websocket.close_args)
 
+    async def test_session_commands_ack_idempotent_transitions(self) -> None:
+        class RecordingConnection:
+            def __init__(self) -> None:
+                self.sent: list[str] = []
+
+            async def send(self, message: str) -> None:
+                self.sent.append(message)
+
+        client = self._client()
+        teacher = DiscoveredTeacher(TEACHER_ID, "127.0.0.1", 8765, 1)
+        websocket = RecordingConnection()
+        session = AuthenticatedConnection(websocket, "test-conn")
+        inbound = (
+            ("SESSION_START", {"session_id": "lesson-1", "max_duration_sec": 60}),
+            ("SESSION_START", {"session_id": "lesson-1", "max_duration_sec": 60}),
+            ("SESSION_START", {"session_id": "lesson-2", "max_duration_sec": 60}),
+            ("SESSION_END", {"session_id": "lesson-2"}),
+            ("SESSION_END", {"session_id": "lesson-1"}),
+            ("SESSION_END", {"session_id": "lesson-1"}),
+            ("SESSION_START", {"session_id": "lesson-3", "max_duration_sec": 0}),
+        )
+        responses = []
+        for seq, (message_type, payload) in enumerate(inbound, start=1):
+            raw_message = _signed_message(
+                self.teacher_private_key,
+                message_type,
+                TEACHER_ID,
+                DEVICE_UUID,
+                payload,
+                conn_id=session.conn_id,
+                seq=seq,
+            )
+            request = json.loads(raw_message)
+            await client._process_session_message(
+                session,
+                teacher,
+                raw_message,
+            )
+            response = json.loads(websocket.sent[-1])
+            self.assertEqual(response["payload"]["ref_msg_id"], request["msg_id"])
+            responses.append(response)
+
+        self.assertEqual(
+            [response["type"] for response in responses],
+            [
+                "CMD_ACK",
+                "CMD_ACK",
+                "CMD_ERR",
+                "CMD_ERR",
+                "CMD_ACK",
+                "CMD_ACK",
+                "CMD_ERR",
+            ],
+        )
+        self.assertEqual(
+            [response["seq"] for response in responses],
+            [1, 2, 3, 4, 5, 6, 7],
+        )
+        self.assertEqual(responses[2]["payload"]["code"], "lesson_already_active")
+        self.assertEqual(responses[3]["payload"]["code"], "session_id_mismatch")
+        self.assertEqual(responses[6]["payload"]["code"], "invalid_session_start")
+        self.assertFalse(client.lesson.is_active)
+
     async def test_session_messages_share_one_locked_sequence(self) -> None:
         class RecordingConnection:
             def __init__(self) -> None:
@@ -1329,6 +1509,42 @@ class AgentClientTests(unittest.IsolatedAsyncioTestCase):
             [("HEARTBEAT", 1), ("CMD_ACK", 2)],
         )
 
+    async def test_heartbeat_clears_session_flag_after_deadline(self) -> None:
+        class RecordingConnection:
+            def __init__(self) -> None:
+                self.sent: list[str] = []
+
+            async def send(self, message: str) -> None:
+                self.sent.append(message)
+
+        now = [100.0]
+        client = self._client()
+        client.lesson = LessonState(lambda: now[0])
+        client.lesson.start("lesson-1", 10)
+        teacher = DiscoveredTeacher(TEACHER_ID, "127.0.0.1", 8765, 1)
+        websocket = RecordingConnection()
+        session = AuthenticatedConnection(websocket, "test-conn")
+
+        await client._send_session_message(
+            session,
+            teacher,
+            "HEARTBEAT",
+            client._heartbeat_payload(),
+        )
+        now[0] += 10
+        await client._send_session_message(
+            session,
+            teacher,
+            "HEARTBEAT",
+            client._heartbeat_payload(),
+        )
+
+        payloads = [json.loads(raw)["payload"] for raw in websocket.sent]
+        self.assertEqual(
+            [payload["in_session"] for payload in payloads],
+            [True, False],
+        )
+
     async def test_initial_heartbeat_ack_uses_short_timeout(self) -> None:
         client = self._client()
         client._retry_index = 4
@@ -1354,6 +1570,58 @@ class AgentClientTests(unittest.IsolatedAsyncioTestCase):
                 await client._complete_handshake(pending)
 
         self.assertEqual(client._retry_index, 4)
+
+    async def test_hello_ack_reconciliation_waits_for_first_heartbeat_ack(self) -> None:
+        teacher = DiscoveredTeacher(TEACHER_ID, "127.0.0.1", 8765, 1)
+        client = self._client()
+        client.lesson.start("lesson-1", 60)
+        websocket = self._fake_teacher_websocket(self.teacher_private_key)
+
+        async def no_ack() -> str:
+            await asyncio.Future()
+
+        websocket.recv = no_ack
+        pending = PendingHandshake(
+            websocket=websocket,
+            teacher=teacher,
+            client_nonce=secrets.token_hex(32),
+            server_nonce=secrets.token_hex(32),
+            teacher_in_session=False,
+        )
+        with patch(
+                "classguard.agent.client.INITIAL_HEARTBEAT_ACK_TIMEOUT_SECONDS",
+                0.01,
+        ):
+            with self.assertRaises(TimeoutError):
+                await client._complete_handshake(pending)
+        self.assertEqual(client.lesson.active_session_id, "lesson-1")
+
+        client = self._client()
+        client.lesson.start("lesson-1", 60)
+        pending = PendingHandshake(
+            websocket=self._fake_teacher_websocket(self.teacher_private_key),
+            teacher=teacher,
+            client_nonce=secrets.token_hex(32),
+            server_nonce=secrets.token_hex(32),
+            teacher_in_session=False,
+        )
+        session = await client._complete_handshake(pending)
+        self.assertFalse(client.lesson.is_active)
+        await session.websocket.close()
+
+        client = self._client()
+        client.lesson.start("lesson-1", 60)
+        pending = PendingHandshake(
+            websocket=self._fake_teacher_websocket(self.teacher_private_key),
+            teacher=teacher,
+            client_nonce=secrets.token_hex(32),
+            server_nonce=secrets.token_hex(32),
+            teacher_in_session=True,
+            teacher_session_id="lesson-1",
+        )
+        session = await client._complete_handshake(pending)
+        self.assertEqual(client.lesson.active_session_id, "lesson-1")
+        await session.websocket.close()
 
     async def test_first_valid_heartbeat_ack_resets_reconnect_backoff(self) -> None:
         client = self._client()

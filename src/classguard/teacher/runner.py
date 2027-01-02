@@ -2,6 +2,7 @@ import asyncio
 import logging
 import queue
 import threading
+from collections.abc import Sequence
 from pathlib import Path
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -66,6 +67,44 @@ class TeacherServerThread:
             return False
         return True
 
+    def start_lesson(
+        self,
+        device_uuids: Sequence[str],
+        max_duration_sec: int,
+    ) -> bool:
+        with self._lock:
+            loop = self._loop
+            server = self._server
+        if loop is None or server is None or not loop.is_running():
+            return False
+        try:
+            loop.call_soon_threadsafe(
+                self._start_lesson_on_loop,
+                server,
+                tuple(device_uuids),
+                max_duration_sec,
+            )
+        except RuntimeError:
+            return False
+        return True
+
+    def end_lesson(self, session_id: str, reason: str = "teacher_ended") -> bool:
+        with self._lock:
+            loop = self._loop
+            server = self._server
+        if loop is None or server is None or not loop.is_running():
+            return False
+        try:
+            loop.call_soon_threadsafe(
+                self._end_lesson_on_loop,
+                server,
+                session_id,
+                reason,
+            )
+        except RuntimeError:
+            return False
+        return True
+
     def stop(self) -> bool:
         self._stop_requested.set()
         with self._lock:
@@ -81,6 +120,32 @@ class TeacherServerThread:
 
     def join(self, timeout: float | None = None) -> None:
         self._thread.join(timeout)
+
+    def _start_lesson_on_loop(
+        self,
+        server: TeacherServer,
+        device_uuids: tuple[str, ...],
+        max_duration_sec: int,
+    ) -> None:
+        try:
+            server.start_lesson(device_uuids, max_duration_sec)
+        except ValueError as exc:
+            self.events.put_nowait(
+                ServerEvent(kind="lesson_error", reason=str(exc)),
+            )
+
+    def _end_lesson_on_loop(
+        self,
+        server: TeacherServer,
+        session_id: str,
+        reason: str,
+    ) -> None:
+        try:
+            server.end_lesson(session_id, reason)
+        except ValueError as exc:
+            self.events.put_nowait(
+                ServerEvent(kind="lesson_error", reason=str(exc)),
+            )
 
     def _thread_main(self) -> None:
         final_kind = "stopped"

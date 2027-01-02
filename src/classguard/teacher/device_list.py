@@ -1,7 +1,7 @@
 import re
 from typing import Literal
 
-from classguard.teacher.server import DeviceState, ServerEvent
+from classguard.teacher.server import CommandResult, DeviceState, ServerEvent
 
 DeviceListStatus = Literal["starting", "running", "failed", "stopped"]
 
@@ -12,6 +12,9 @@ class DeviceList:
         self.reason: str | None = None
         self.stale = False
         self._devices: dict[str, DeviceState] = {}
+        self.lesson_session_id: str | None = None
+        self.lesson_error: str | None = None
+        self.command_results: dict[tuple[str, str | None], CommandResult] = {}
 
     @property
     def rows(self) -> tuple[DeviceState, ...]:
@@ -22,6 +25,7 @@ class DeviceList:
             self.status = "running"
             self.reason = None
             self.stale = False
+            self.lesson_error = None
         elif event.kind == "start_failed":
             self.status = "failed"
             self.reason = event.reason
@@ -39,6 +43,21 @@ class DeviceList:
             if event.device is None:
                 raise ValueError("device event must contain a device state")
             self._devices[event.device.device_uuid] = event.device
+        elif event.kind == "lesson_started":
+            if event.session_id is None:
+                raise ValueError("lesson_started event must contain a session_id")
+            self.lesson_session_id = event.session_id
+            self.lesson_error = None
+        elif event.kind == "lesson_ended":
+            if self.lesson_session_id == event.session_id:
+                self.lesson_session_id = None
+        elif event.kind == "lesson_error":
+            self.lesson_error = event.reason or "Could not change lesson state"
+        elif event.kind == "command_result":
+            if event.command_result is None:
+                raise ValueError("command_result event must contain a result")
+            result = event.command_result
+            self.command_results[(result.device_uuid, result.msg_id)] = result
         else:
             raise ValueError(f"unsupported server event kind: {event.kind}")
 

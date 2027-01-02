@@ -2,7 +2,7 @@ import unittest
 from uuid import uuid4
 
 from classguard.teacher.device_list import DeviceList
-from classguard.teacher.server import DeviceState, ServerEvent
+from classguard.teacher.server import CommandResult, DeviceState, ServerEvent
 
 
 def _device(
@@ -111,6 +111,25 @@ class DeviceListTests(unittest.TestCase):
     def test_device_event_requires_payload(self) -> None:
         with self.assertRaisesRegex(ValueError, "device state"):
             DeviceList().apply(ServerEvent(kind="device"))
+
+    def test_lesson_errors_and_command_results_are_retained(self) -> None:
+        devices = DeviceList()
+        result = CommandResult(
+            device_uuid="device-1",
+            msg_id="message-1",
+            command_type="SESSION_START",
+            status="no_response",
+            detail="No response before timeout",
+        )
+
+        devices.apply(ServerEvent(kind="lesson_error", reason="already active"))
+        devices.apply(ServerEvent(kind="command_result", command_result=result))
+
+        self.assertEqual(devices.lesson_error, "already active")
+        self.assertEqual(
+            devices.command_results[("device-1", "message-1")],
+            result,
+        )
 
     def test_unknown_event_kind_is_rejected(self) -> None:
         event = ServerEvent(kind="other")  # type: ignore[arg-type]

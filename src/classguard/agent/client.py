@@ -36,6 +36,7 @@ from classguard.core.protocol import (
     _is_session_envelope,
     make_envelope,
 )
+from classguard.lesson import LessonState
 
 logger = logging.getLogger(__name__)
 
@@ -70,6 +71,8 @@ class PendingHandshake:
     teacher: DiscoveredTeacher
     client_nonce: str
     server_nonce: str
+    teacher_in_session: bool = False
+    teacher_session_id: str | None = None
 
 
 def default_device_uuid_path() -> Path:
@@ -128,6 +131,7 @@ class AgentClient:
         self.device_uuid = device_uuid if device_uuid is not None else str(uuid4())
         self.pc_id = pc_id or socket.gethostname()
         self.teacher_id = teacher_id
+        self.lesson = LessonState()
         self.candidates = CandidateStore()
         self._candidate_available = asyncio.Event()
         self._retry_index = 0
@@ -434,12 +438,31 @@ class AgentClient:
                 or not _is_nonce(ack_payload.get("server_nonce"))
             ):
                 raise ValueError("HELLO_ACK has invalid handshake nonces")
+            teacher_in_session = ack_payload.get("in_session")
+            teacher_session_id = ack_payload.get("session_id")
+            if (
+                    not isinstance(teacher_in_session, bool)
+                    or (
+                    teacher_in_session
+                    and (
+                            not isinstance(teacher_session_id, str)
+                            or not teacher_session_id
+                    )
+            )
+                    or (
+                    not teacher_in_session
+                    and teacher_session_id is not None
+            )
+            ):
+                raise ValueError("HELLO_ACK has invalid lesson state")
 
             pending = PendingHandshake(
                 websocket=websocket,
                 teacher=teacher,
                 client_nonce=client_nonce,
                 server_nonce=ack_payload["server_nonce"],
+                teacher_in_session=teacher_in_session,
+                teacher_session_id=teacher_session_id,
             )
             handed_off = True
             return pending
@@ -468,6 +491,10 @@ class AgentClient:
             session,
             pending.teacher,
             timeout=INITIAL_HEARTBEAT_ACK_TIMEOUT_SECONDS,
+        )
+        self.lesson.reconcile(
+            pending.teacher_in_session,
+            pending.teacher_session_id,
         )
         return session
 
@@ -522,10 +549,7 @@ class AgentClient:
             session,
             teacher,
             "HEARTBEAT",
-            {
-                "status": "online",
-                "in_session": False,
-            },
+            self._heartbeat_payload(),
         )
         try:
             raw_ack = await asyncio.wait_for(
@@ -539,6 +563,12 @@ class AgentClient:
             ) from exc
 
         await self._process_session_message(session, teacher, raw_ack)
+
+    def _heartbeat_payload(self) -> dict[str, object]:
+        return {
+            "status": "online",
+            "in_session": self.lesson.is_active,
+        }
 
     async def _send_session_message(
         self,
@@ -579,10 +609,7 @@ class AgentClient:
                 session,
                 teacher,
                 "HEARTBEAT",
-                {
-                    "status": "online",
-                    "in_session": False,
-                },
+                self._heartbeat_payload(),
             )
 
     async def _read_session_messages(
@@ -609,6 +636,12 @@ class AgentClient:
         message_type = message["type"]
         if message_type == "HEARTBEAT_ACK":
             self._process_heartbeat_ack(session)
+            return
+        if message_type == "SESSION_START":
+            await self._handle_session_start(session, teacher, message)
+            return
+        if message_type == "SESSION_END":
+            await self._handle_session_end(session, teacher, message)
             return
         raise ValueError(f"Unsupported session message type: {message_type!r}")
 
@@ -648,6 +681,104 @@ class AgentClient:
         if not session.heartbeat_acknowledged:
             session.heartbeat_acknowledged = True
             self._retry_index = 0
+
+    async def _handle_session_start(
+        self,
+        session: AuthenticatedConnection,
+        teacher: DiscoveredTeacher,
+        message: dict,
+    ) -> None:
+        payload = message["payload"]
+        session_id = payload.get("session_id")
+        duration = payload.get("max_duration_sec")
+        try:
+            if not isinstance(session_id, str) or not session_id:
+                raise ValueError("session_id must be a non-empty string")
+            if not isinstance(duration, int) or isinstance(duration, bool):
+                raise ValueError("max_duration_sec must be an integer")
+            result = self.lesson.start(session_id, duration)
+        except ValueError as exc:
+            await self._send_command_response(
+                session,
+                teacher,
+                message["msg_id"],
+                error_code="invalid_session_start",
+                detail=str(exc),
+            )
+            return
+
+        if result == "conflict":
+            await self._send_command_response(
+                session,
+                teacher,
+                message["msg_id"],
+                error_code="lesson_already_active",
+                detail="A different lesson is already active",
+            )
+            return
+        await self._send_command_response(
+            session,
+            teacher,
+            message["msg_id"],
+            detail=result,
+        )
+
+    async def _handle_session_end(
+        self,
+        session: AuthenticatedConnection,
+        teacher: DiscoveredTeacher,
+        message: dict,
+    ) -> None:
+        session_id = message["payload"].get("session_id")
+        if not isinstance(session_id, str) or not session_id:
+            await self._send_command_response(
+                session,
+                teacher,
+                message["msg_id"],
+                error_code="invalid_session_end",
+                detail="session_id must be a non-empty string",
+            )
+            return
+
+        result = self.lesson.end(session_id)
+        if result == "conflict":
+            await self._send_command_response(
+                session,
+                teacher,
+                message["msg_id"],
+                error_code="session_id_mismatch",
+                detail="The active lesson has a different session_id",
+            )
+            return
+        await self._send_command_response(
+            session,
+            teacher,
+            message["msg_id"],
+            detail=result,
+        )
+
+    async def _send_command_response(
+        self,
+        session: AuthenticatedConnection,
+        teacher: DiscoveredTeacher,
+        ref_msg_id: str,
+        *,
+        error_code: str | None = None,
+        detail: str,
+    ) -> None:
+        message_type = "CMD_ERR" if error_code is not None else "CMD_ACK"
+        payload: dict[str, object] = {
+            "ref_msg_id": ref_msg_id,
+            "detail": detail,
+        }
+        if error_code is not None:
+            payload["code"] = error_code
+        await self._send_session_message(
+            session,
+            teacher,
+            message_type,
+            payload,
+        )
 
     @staticmethod
     async def _stop_session_tasks(session: AuthenticatedConnection) -> None:

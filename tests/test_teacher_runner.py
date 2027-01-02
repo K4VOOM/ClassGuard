@@ -91,6 +91,44 @@ class TeacherServerThreadTests(unittest.TestCase):
         self.assertFalse(runner.request_snapshot())
         self.assertFalse(runner.stop())
 
+    def test_second_lesson_start_returns_error_event(self) -> None:
+        class WaitingBeacon:
+            def __init__(self, *_args, **_kwargs) -> None:
+                self.started = asyncio.Event()
+
+            async def run(self) -> None:
+                self.started.set()
+                await asyncio.Future()
+
+        with patch(
+                "classguard.teacher.runner.BeaconBroadcaster",
+                WaitingBeacon,
+        ):
+            runner = self._runner()
+            runner.start()
+            self.assertEqual(self._next_event(runner).kind, "started")
+            self.assertTrue(runner.start_lesson(("device-1",), 60))
+            started = self._next_event(runner)
+            self.assertEqual(started.kind, "lesson_started")
+            session_id = started.session_id
+            offline = self._next_event(runner)
+            self.assertEqual(offline.command_result.status, "offline")
+
+            self.assertTrue(runner.start_lesson(("device-1",), 60))
+            error = self._next_event(runner)
+            self.assertEqual(error.kind, "lesson_error")
+            self.assertIn("already active", error.reason)
+
+            self.assertTrue(runner.end_lesson(session_id))
+            ended = self._next_event(runner)
+            self.assertEqual(ended.kind, "lesson_ended")
+            self.assertEqual(ended.session_id, session_id)
+            self.assertTrue(runner.stop())
+            runner.join(3)
+
+        self.assertEqual(self._next_event(runner).kind, "stopped")
+        self.assertFalse(runner.is_alive)
+
     def test_port_in_use_reports_start_failed_and_terminates_thread(self) -> None:
         with (
             socket.socket() as occupied,

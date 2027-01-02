@@ -211,6 +211,9 @@ class MainWindow(QMainWindow):
             if reason:
                 text += f" {reason}"
             object_name = "error"
+        elif status == "running" and self._devices.lesson_error:
+            text = f"Не вдалося виконати дію з уроком. {self._devices.lesson_error}"
+            object_name = "error"
         elif not rows:
             text = (
                 "Ще немає відомих комп'ютерів. Покладіть відкриті ключі учнів "

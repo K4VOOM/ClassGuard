@@ -6,10 +6,10 @@ import logging
 import queue
 import secrets
 import time
-from collections.abc import Sequence
+from collections.abc import Coroutine, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 from uuid import UUID, uuid4
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import (
@@ -32,6 +32,7 @@ from classguard.core.protocol import (
     _is_session_envelope,
     make_envelope,
 )
+from classguard.lesson import LessonState
 from classguard.teacher.beacon import (
     DEFAULT_BROADCAST_ADDRESS,
     BeaconBroadcaster,
@@ -41,6 +42,7 @@ logger = logging.getLogger(__name__)
 
 HEARTBEAT_TIMEOUT_SECONDS = 15.0
 HELLO_TIMEOUT_SECONDS = 10.0
+COMMAND_RESPONSE_TIMEOUT_SECONDS = 5.0
 
 
 @dataclass
@@ -55,6 +57,25 @@ class ClientSession:
     send_seq: int = 0
     online: bool = False
     send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    hello_ack_session_id: str | None = None
+    lesson_start_session_id: str | None = None
+
+
+@dataclass(frozen=True)
+class CommandResult:
+    device_uuid: str
+    msg_id: str | None
+    command_type: str
+    status: Literal["acknowledged", "error", "no_response", "offline"]
+    code: str | None = None
+    detail: str | None = None
+
+
+@dataclass
+class PendingCommand:
+    device_uuid: str
+    command_type: str
+    timeout_task: asyncio.Task[None] | None = None
 
 
 @dataclass(frozen=True)
@@ -67,10 +88,22 @@ class DeviceState:
 
 @dataclass(frozen=True)
 class ServerEvent:
-    kind: Literal["snapshot", "device", "started", "start_failed", "stopped"]
+    kind: Literal[
+        "snapshot",
+        "device",
+        "started",
+        "start_failed",
+        "stopped",
+        "lesson_started",
+        "lesson_ended",
+        "lesson_error",
+        "command_result",
+    ]
     devices: tuple[DeviceState, ...] = ()
     device: DeviceState | None = None
     reason: str | None = None
+    session_id: str | None = None
+    command_result: CommandResult | None = None
 
 
 class TeacherServer:
@@ -93,6 +126,11 @@ class TeacherServer:
         self.agent_public_keys_dir = agent_public_keys_dir
         self.sessions: dict[str, ClientSession] = {}
         self.devices = self._load_known_devices()
+        self.lesson = LessonState()
+        self.lesson_devices: frozenset[str] = frozenset()
+        self.pending_commands: dict[str, PendingCommand] = {}
+        self._command_tasks: set[asyncio.Task[None]] = set()
+        self._lesson_expiry_task: asyncio.Task[None] | None = None
         self.events = events if events is not None else queue.Queue()
         self.started = asyncio.Event()
 
@@ -110,6 +148,90 @@ class TeacherServer:
         finally:
             server.close()
             await server.wait_closed()
+            await self._stop_command_tasks()
+
+    def start_lesson(
+        self,
+        device_uuids: Sequence[str],
+        max_duration_sec: int,
+    ) -> str:
+        if self.lesson.is_active:
+            raise ValueError("A lesson is already active")
+        targets = frozenset(device_uuids)
+        if not targets or any(
+                not isinstance(device_uuid, str) or not device_uuid
+                        for device_uuid in targets
+        ):
+            raise ValueError("Select at least one valid device")
+        self._cancel_lesson_expiry()
+        session_id = str(uuid4())
+        self.lesson.start(session_id, max_duration_sec)
+        self.lesson_devices = targets
+        self._lesson_expiry_task = asyncio.create_task(
+            self._expire_lesson(session_id, max_duration_sec),
+            name=f"teacher-lesson-expiry-{session_id}",
+        )
+        self.events.put_nowait(
+            ServerEvent(kind="lesson_started", session_id=session_id),
+        )
+        for device_uuid in targets:
+            session = self.sessions.get(device_uuid)
+            if session is None:
+                self._publish_command_result(
+                    CommandResult(
+                        device_uuid=device_uuid,
+                        msg_id=None,
+                        command_type="SESSION_START",
+                        status="offline",
+                        detail="Device is offline",
+                    ),
+                )
+            elif session.online:
+                self._schedule_command(
+                    self._send_lesson_start(session, session_id),
+                )
+        return session_id
+
+    def end_lesson(self, session_id: str, reason: str = "teacher_ended") -> bool:
+        active_session_id = self.lesson.active_session_id
+        if active_session_id != session_id:
+            if active_session_id is None:
+                return False
+            raise ValueError("session_id does not match the active lesson")
+        targets = self.lesson_devices
+        self.lesson.end(session_id)
+        self._cancel_lesson_expiry()
+        self.lesson_devices = frozenset()
+        self.events.put_nowait(
+            ServerEvent(kind="lesson_ended", session_id=session_id),
+        )
+        for device_uuid in targets:
+            session = self.sessions.get(device_uuid)
+            if session is not None and session.online:
+                self._schedule_command(
+                    self._send_session_command(
+                        session,
+                        "SESSION_END",
+                        {"session_id": session_id, "reason": reason},
+                    ),
+                )
+        return True
+
+    async def _expire_lesson(self, session_id: str, duration: int) -> None:
+        await asyncio.sleep(duration)
+        end_result = self.lesson.end(session_id)
+        if end_result in ("ended", "no_active_lesson"):
+            self.lesson_devices = frozenset()
+            self._lesson_expiry_task = None
+            self.events.put_nowait(
+                ServerEvent(kind="lesson_ended", session_id=session_id),
+            )
+
+    def _cancel_lesson_expiry(self) -> None:
+        task = self._lesson_expiry_task
+        self._lesson_expiry_task = None
+        if task is not None and not task.done():
+            task.cancel()
 
     def _load_known_devices(self) -> dict[str, DeviceState]:
         devices: dict[str, DeviceState] = {}
@@ -224,14 +346,20 @@ class TeacherServer:
                 return
 
             server_nonce = secrets.token_hex(32)
+            lesson_id = self.lesson.active_session_id
+            in_session = (
+                lesson_id is not None and device_uuid in self.lesson_devices
+            )
+            if lesson_id is None:
+                self.lesson_devices = frozenset()
             hello_ack = self._signed_message(
                 "HELLO_ACK",
                 device_uuid,
                 {
                     "client_nonce": client_nonce,
                     "server_nonce": server_nonce,
-                    "in_session": False,
-                    "session_id": None,
+                    "in_session": in_session,
+                    "session_id": lesson_id if in_session else None,
                     "policy_ver": "dev",
                 },
             )
@@ -280,6 +408,7 @@ class TeacherServer:
                 agent_public_key=agent_public_key,
                 conn_id=conn_id,
                 last_heartbeat=time.monotonic(),
+                hello_ack_session_id=lesson_id if in_session else None,
             )
             previous_device = self.devices.get(device_uuid)
             device = DeviceState(
@@ -346,10 +475,15 @@ class TeacherServer:
             message = self._decode_message(raw_message)
             message = self._validate_session_message(session, message)
             session.recv_seq = message["seq"]
-            if message["type"] != "HEARTBEAT":
+            message_type = message["type"]
+            if message_type in ("CMD_ACK", "CMD_ERR"):
+                self._process_command_response(session, message)
+                continue
+            if message_type != "HEARTBEAT":
                 raise ValueError(
-                    f"Unsupported session message type: {message['type']!r}",
+                    f"Unsupported session message type: {message_type!r}",
                 )
+            first_heartbeat = not session.online
             session.last_heartbeat = time.monotonic()
             if not session.online:
                 session.online = True
@@ -365,14 +499,233 @@ class TeacherServer:
                         ),
                     )
 
-            async with session.send_lock:
-                session.send_seq += 1
-                ack = self._heartbeat_ack(
-                    session.device_uuid,
-                    session.conn_id,
-                    session.send_seq,
+            await self._send_session_message(
+                session,
+                "HEARTBEAT_ACK",
+                {
+                    "server_ts": int(time.time()),
+                    "policy_ver": "dev",
+                },
+            )
+            if first_heartbeat:
+                active_lesson_id = self.lesson.active_session_id
+                if (
+                        session.hello_ack_session_id is not None
+                        and (
+                        active_lesson_id != session.hello_ack_session_id
+                        or session.device_uuid not in self.lesson_devices
                 )
-                await session.connection.send(ack)
+                ):
+                    await self._send_session_command(
+                        session,
+                        "SESSION_END",
+                        {
+                            "session_id": session.hello_ack_session_id,
+                            "reason": "teacher_state_changed_during_handshake",
+                        },
+                    )
+                if (
+                        active_lesson_id is not None
+                        and session.device_uuid in self.lesson_devices
+                ):
+                    await self._send_lesson_start(session, active_lesson_id)
+
+    async def _send_lesson_start(
+        self,
+        session: ClientSession,
+        session_id: str,
+    ) -> None:
+        if (
+                self.lesson.active_session_id != session_id
+                or session.device_uuid not in self.lesson_devices
+                or session.lesson_start_session_id == session_id
+        ):
+            return
+        remaining = self.lesson.remaining_seconds
+        if remaining is None or remaining < 1:
+            return
+        session.lesson_start_session_id = session_id
+        await self._send_session_command(
+            session,
+            "SESSION_START",
+            {
+                "session_id": session_id,
+                "max_duration_sec": remaining,
+            },
+        )
+
+    async def _send_session_command(
+        self,
+        session: ClientSession,
+        message_type: str,
+        payload: dict[str, object],
+    ) -> str:
+        msg_id = str(uuid4())
+        pending = PendingCommand(session.device_uuid, message_type)
+        self.pending_commands[msg_id] = pending
+        pending.timeout_task = asyncio.create_task(
+            self._expire_pending_command(msg_id),
+            name=f"teacher-command-timeout-{msg_id}",
+        )
+        self._command_tasks.add(pending.timeout_task)
+        pending.timeout_task.add_done_callback(self._command_task_done)
+        try:
+            await self._send_session_message(
+                session,
+                message_type,
+                payload,
+                msg_id=msg_id,
+            )
+        except (ConnectionClosed, OSError) as exc:
+            self._finish_pending_command(
+                msg_id,
+                CommandResult(
+                    device_uuid=session.device_uuid,
+                    msg_id=msg_id,
+                    command_type=message_type,
+                    status="error",
+                    code="send_failed",
+                    detail=str(exc) or type(exc).__name__,
+                ),
+            )
+        return msg_id
+
+    async def _send_session_message(
+        self,
+        session: ClientSession,
+        message_type: str,
+        payload: dict[str, object],
+        *,
+        msg_id: str | None = None,
+    ) -> None:
+        async with session.send_lock:
+            session.send_seq += 1
+            raw_message = self._signed_message(
+                message_type,
+                session.device_uuid,
+                payload,
+                conn_id=session.conn_id,
+                seq=session.send_seq,
+                msg_id=msg_id,
+            )
+            await session.connection.send(raw_message)
+
+    def _process_command_response(
+        self,
+        session: ClientSession,
+        message: dict,
+    ) -> None:
+        payload = message["payload"]
+        ref_msg_id = payload.get("ref_msg_id")
+        if not isinstance(ref_msg_id, str):
+            logger.warning(
+                "Device %s sent a command response without ref_msg_id",
+                session.pc_id,
+            )
+            return
+        pending = self.pending_commands.get(ref_msg_id)
+        if pending is None:
+            logger.debug(
+                "Ignoring late or duplicate response %s from %s",
+                ref_msg_id,
+                session.pc_id,
+            )
+            return
+        if pending.device_uuid != session.device_uuid:
+            logger.warning(
+                "Ignoring response %s from the wrong device %s",
+                ref_msg_id,
+                session.pc_id,
+            )
+            return
+        status = (
+            "acknowledged"
+            if message["type"] == "CMD_ACK"
+            else "error"
+        )
+        result = CommandResult(
+            device_uuid=session.device_uuid,
+            msg_id=ref_msg_id,
+            command_type=pending.command_type,
+            status=status,
+            code=payload.get("code") if isinstance(payload.get("code"), str) else None,
+            detail=(
+                payload.get("detail")
+                if isinstance(payload.get("detail"), str)
+                else None
+            ),
+        )
+        self._finish_pending_command(ref_msg_id, result)
+
+    async def _expire_pending_command(self, msg_id: str) -> None:
+        await asyncio.sleep(COMMAND_RESPONSE_TIMEOUT_SECONDS)
+        pending = self.pending_commands.get(msg_id)
+        if pending is not None:
+            self._finish_pending_command(
+                msg_id,
+                CommandResult(
+                    device_uuid=pending.device_uuid,
+                    msg_id=msg_id,
+                    command_type=pending.command_type,
+                    status="no_response",
+                    detail="No response before timeout",
+                ),
+            )
+
+    def _finish_pending_command(
+        self,
+        msg_id: str,
+        result: CommandResult,
+    ) -> None:
+        pending = self.pending_commands.pop(msg_id, None)
+        if pending is None:
+            return
+        timeout_task = pending.timeout_task
+        if (
+                timeout_task is not None
+                and timeout_task is not asyncio.current_task()
+                and not timeout_task.done()
+        ):
+            timeout_task.cancel()
+        self._publish_command_result(result)
+
+    def _publish_command_result(self, result: CommandResult) -> None:
+        self.events.put_nowait(
+            ServerEvent(kind="command_result", command_result=result),
+        )
+
+    def _schedule_command(
+        self,
+        coroutine: Coroutine[Any, Any, Any],
+    ) -> None:
+        task = asyncio.create_task(coroutine)
+        self._command_tasks.add(task)
+        task.add_done_callback(self._command_task_done)
+
+    def _command_task_done(self, task: asyncio.Task[None]) -> None:
+        self._command_tasks.discard(task)
+        if task.cancelled():
+            return
+        error = task.exception()
+        if error is not None:
+            logger.error(
+                "Teacher command task failed",
+                exc_info=(type(error), error, error.__traceback__),
+            )
+
+    async def _stop_command_tasks(self) -> None:
+        expiry_task = self._lesson_expiry_task
+        self._cancel_lesson_expiry()
+        tasks = tuple(self._command_tasks) + (
+            (expiry_task,) if expiry_task is not None else ()
+        )
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._command_tasks.clear()
+        self.pending_commands.clear()
 
     def _validate_session_message(
         self,
@@ -407,10 +760,11 @@ class TeacherServer:
         *,
         conn_id: str | None = None,
         seq: int | None = None,
+        msg_id: str | None = None,
     ) -> str:
         envelope = make_envelope(
             message_type=message_type,
-            msg_id=str(uuid4()),
+            msg_id=msg_id or str(uuid4()),
             nonce=secrets.token_hex(16),
             sender=self.teacher_id,
             recipient=device_uuid,
@@ -421,18 +775,6 @@ class TeacherServer:
         return json.dumps(
             sign_envelope(envelope, self.private_key),
             separators=(",", ":"),
-        )
-
-    def _heartbeat_ack(self, device_uuid: str, conn_id: str, seq: int) -> str:
-        return self._signed_message(
-            "HEARTBEAT_ACK",
-            device_uuid,
-            {
-                "server_ts": int(time.time()),
-                "policy_ver": "dev",
-            },
-            conn_id=conn_id,
-            seq=seq,
         )
 
     @staticmethod
