@@ -28,7 +28,7 @@ def default_config_path() -> Path:
 def load_config(path: Path | str | None = None) -> TeacherConfig:
     config_path = Path(path) if path is not None else default_config_path()
     try:
-        raw = config_path.read_text(encoding="utf-8")
+        raw = config_path.read_text(encoding="utf-8-sig")
     except (OSError, UnicodeError) as exc:
         raise ConfigError(f"Cannot read teacher config {config_path}: {exc}") from exc
 

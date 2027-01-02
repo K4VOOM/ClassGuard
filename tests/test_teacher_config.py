@@ -45,6 +45,16 @@ class TeacherConfigTests(unittest.TestCase):
             ),
         )
 
+    def test_loads_utf8_config_with_bom(self) -> None:
+        self.config_path.write_text(
+            json.dumps(self.config_data),
+            encoding="utf-8-sig",
+        )
+
+        config = load_config(self.config_path)
+
+        self.assertEqual(config.teacher_id, "teacher-1")
+
     def test_default_path_uses_local_app_data(self) -> None:
         with patch.dict(
                 os.environ,
