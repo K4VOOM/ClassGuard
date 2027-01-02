@@ -1,6 +1,6 @@
 import asyncio
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from classguard.agent.listener import DiscoveryProtocol, TeacherListener
 from classguard.core.discovery import pack_discovery_beacon
@@ -29,7 +29,8 @@ class BeaconBroadcasterTests(unittest.TestCase):
                     BeaconBroadcaster("teacher-1", 8765, interval=interval)
 
     def test_error_received_logs_at_most_once_per_30_seconds(self) -> None:
-        protocol = BeaconProtocol()
+        loop = asyncio.new_event_loop()
+        protocol = BeaconProtocol(loop.create_future())
         with (
             patch(
                 "classguard.teacher.beacon.time.monotonic",
@@ -40,8 +41,44 @@ class BeaconBroadcasterTests(unittest.TestCase):
             protocol.error_received(OSError("network unavailable"))
             protocol.error_received(OSError("network unavailable"))
             protocol.error_received(OSError("network unavailable"))
+        loop.close()
 
         self.assertEqual(log_warning.call_count, 2)
+
+    def test_started_is_set_after_endpoint_creation_and_sendto(self) -> None:
+        async def check_started() -> None:
+            loop = asyncio.get_running_loop()
+            connection_closed = loop.create_future()
+            protocol = BeaconProtocol(connection_closed)
+            send_called = asyncio.Event()
+
+            class Transport:
+                def sendto(self, _packet, _destination) -> None:
+                    send_called.set()
+
+                def close(self) -> None:
+                    pass
+
+            transport = Transport()
+            broadcaster = BeaconBroadcaster("teacher-1", 8765)
+            with patch.object(
+                    loop,
+                    "create_datagram_endpoint",
+                    new=AsyncMock(return_value=(transport, protocol)),
+            ) as create_endpoint:
+                task = asyncio.create_task(broadcaster.run())
+                try:
+                    await asyncio.wait_for(broadcaster.started.wait(), timeout=1)
+                    self.assertTrue(send_called.is_set())
+                    create_endpoint.assert_awaited_once()
+                    self.assertTrue(
+                        create_endpoint.await_args.kwargs["allow_broadcast"],
+                    )
+                finally:
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+
+        asyncio.run(check_started())
 
 
 class TeacherListenerTests(unittest.TestCase):

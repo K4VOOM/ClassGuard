@@ -18,8 +18,10 @@ DEFAULT_BROADCAST_ADDRESS = "255.255.255.255"
 
 
 class BeaconProtocol(asyncio.DatagramProtocol):
-    def __init__(self) -> None:
+    def __init__(self, connection_closed: asyncio.Future[None]) -> None:
+        self.connection_closed = connection_closed
         self._last_error_reported_at: float | None = None
+        self._closing = False
 
     def error_received(self, exc: Exception) -> None:
         self.report_error(exc)
@@ -32,6 +34,16 @@ class BeaconProtocol(asyncio.DatagramProtocol):
         ):
             logger.warning("Could not send teacher discovery beacon: %s", exc)
             self._last_error_reported_at = now
+
+    def connection_lost(self, exc: Exception | None) -> None:
+        if self._closing:
+            return
+        error = exc or RuntimeError("Beacon UDP transport closed unexpectedly")
+        if not self.connection_closed.done():
+            self.connection_closed.set_exception(error)
+
+    def mark_closing(self) -> None:
+        self._closing = True
 
 
 class BeaconBroadcaster:
@@ -65,11 +77,13 @@ class BeaconBroadcaster:
         self.ws_port = ws_port
         self.interval = interval
         self.broadcast_address = broadcast_address
+        self.started = asyncio.Event()
 
     async def run(self) -> None:
         loop = asyncio.get_running_loop()
+        connection_closed: asyncio.Future[None] = loop.create_future()
         transport, protocol = await loop.create_datagram_endpoint(
-            BeaconProtocol,
+            lambda: BeaconProtocol(connection_closed),
             local_addr=("0.0.0.0", 0),
             family=socket.AF_INET,
             allow_broadcast=True,
@@ -92,8 +106,16 @@ class BeaconBroadcaster:
                     transport.sendto(packet, destination)
                 except OSError as exc:
                     protocol.report_error(exc)
-                await asyncio.sleep(self.interval)
+                self.started.set()
+                try:
+                    await asyncio.wait_for(
+                        asyncio.shield(connection_closed),
+                        timeout=self.interval,
+                    )
+                except TimeoutError:
+                    continue
         finally:
+            protocol.mark_closing()
             transport.close()
 
 

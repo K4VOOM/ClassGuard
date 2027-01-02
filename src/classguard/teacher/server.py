@@ -3,6 +3,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import queue
 import secrets
 import time
 from collections.abc import Sequence
@@ -65,9 +66,10 @@ class DeviceState:
 
 @dataclass(frozen=True)
 class ServerEvent:
-    kind: Literal["snapshot", "device"]
+    kind: Literal["snapshot", "device", "started", "start_failed", "stopped"]
     devices: tuple[DeviceState, ...] = ()
     device: DeviceState | None = None
+    reason: str | None = None
 
 
 class TeacherServer:
@@ -80,6 +82,7 @@ class TeacherServer:
         heartbeat_timeout: float = HEARTBEAT_TIMEOUT_SECONDS,
         private_key: Ed25519PrivateKey,
         agent_public_keys_dir: Path,
+        events: queue.Queue[ServerEvent] | None = None,
     ) -> None:
         self.teacher_id = teacher_id
         self.host = host
@@ -89,7 +92,7 @@ class TeacherServer:
         self.agent_public_keys_dir = agent_public_keys_dir
         self.sessions: dict[str, ClientSession] = {}
         self.devices = self._load_known_devices()
-        self.events: asyncio.Queue[ServerEvent] = asyncio.Queue()
+        self.events = events if events is not None else queue.Queue()
         self.started = asyncio.Event()
 
     async def run(self) -> None:
