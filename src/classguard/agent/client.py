@@ -9,7 +9,7 @@ import socket
 import sys
 import time
 from collections.abc import Coroutine, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
@@ -58,6 +58,10 @@ class AuthenticatedConnection:
     send_seq: int = 0
     recv_seq: int = 0
     heartbeat_acknowledged: bool = False
+    send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    last_heartbeat_ack_at: float | None = None
+    reader_task: asyncio.Task[None] | None = None
+    heartbeat_task: asyncio.Task[None] | None = None
 
 
 @dataclass
@@ -148,11 +152,11 @@ class AgentClient:
                     teacher.ip,
                     teacher.ws_port,
                 )
+                connection_lost = False
                 try:
                     await self._heartbeat_session(
                         session,
                         teacher,
-                        first_acknowledged=True,
                     )
                 except (
                         OSError,
@@ -165,8 +169,13 @@ class AgentClient:
                         teacher.teacher_id,
                         exc,
                     )
+                    connection_lost = True
                 finally:
                     await self._close_websocket(session.websocket)
+                if connection_lost:
+                    delay = self._retry_delay(self._retry_index)
+                    self._retry_index += 1
+                    await asyncio.sleep(delay)
         finally:
             address_watcher.cancel()
             await asyncio.gather(address_watcher, return_exceptions=True)
@@ -462,19 +471,43 @@ class AgentClient:
         )
         return session
 
+    def _start_session_tasks(
+        self,
+        session: AuthenticatedConnection,
+        teacher: DiscoveredTeacher,
+    ) -> None:
+        if session.reader_task is not None:
+            return
+        session.reader_task = asyncio.create_task(
+            self._read_session_messages(session, teacher),
+            name=f"agent-reader-{teacher.teacher_id}",
+        )
+        session.heartbeat_task = asyncio.create_task(
+            self._send_heartbeats(session, teacher),
+            name=f"agent-heartbeat-{teacher.teacher_id}",
+        )
+
     async def _heartbeat_session(
         self,
         session: AuthenticatedConnection,
         teacher: DiscoveredTeacher,
-        *,
-        first_acknowledged: bool = False,
     ) -> None:
-        if first_acknowledged:
-            await asyncio.sleep(HEARTBEAT_INTERVAL_SECONDS)
-
-        while True:
-            await self._exchange_heartbeat(session, teacher)
-            await asyncio.sleep(HEARTBEAT_INTERVAL_SECONDS)
+        self._start_session_tasks(session, teacher)
+        try:
+            reader_task = session.reader_task
+            heartbeat_task = session.heartbeat_task
+            assert reader_task is not None
+            assert heartbeat_task is not None
+            tasks = (reader_task, heartbeat_task)
+            done, _ = await asyncio.wait(
+                tasks,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for completed in done:
+                completed.result()
+            raise WebSocketException("Session task exited unexpectedly")
+        finally:
+            await self._stop_session_tasks(session)
 
     async def _exchange_heartbeat(
         self,
@@ -485,18 +518,19 @@ class AgentClient:
     ) -> None:
         if timeout is None:
             timeout = HEARTBEAT_ACK_TIMEOUT_SECONDS
-        session.send_seq += 1
-        heartbeat = self._message(
-            "HEARTBEAT",
-            teacher.teacher_id,
-            {
-                "status": "online",
-                "in_session": False,
-            },
-            conn_id=session.conn_id,
-            seq=session.send_seq,
-        )
-        await session.websocket.send(heartbeat)
+        async with session.send_lock:
+            session.send_seq += 1
+            heartbeat = self._message(
+                "HEARTBEAT",
+                teacher.teacher_id,
+                {
+                    "status": "online",
+                    "in_session": False,
+                },
+                conn_id=session.conn_id,
+                seq=session.send_seq,
+            )
+            await session.websocket.send(heartbeat)
         try:
             raw_ack = await asyncio.wait_for(
                 session.websocket.recv(),
@@ -508,10 +542,77 @@ class AgentClient:
                 f"{timeout:g} seconds",
             ) from exc
 
-        ack = self._decode_message(raw_ack)
+        await self._process_heartbeat_ack(session, teacher, raw_ack)
+
+    async def _send_heartbeats(
+        self,
+        session: AuthenticatedConnection,
+        teacher: DiscoveredTeacher,
+    ) -> None:
+        while True:
+            await asyncio.sleep(HEARTBEAT_INTERVAL_SECONDS)
+            last_ack_at = session.last_heartbeat_ack_at
+            if (
+                    last_ack_at is None
+                    or time.monotonic() - last_ack_at
+                    > HEARTBEAT_ACK_TIMEOUT_SECONDS
+            ):
+                raise TimeoutError(
+                    "No HEARTBEAT_ACK received within "
+                    f"{HEARTBEAT_ACK_TIMEOUT_SECONDS:g} seconds",
+                )
+            async with session.send_lock:
+                session.send_seq += 1
+                heartbeat = self._message(
+                    "HEARTBEAT",
+                    teacher.teacher_id,
+                    {
+                        "status": "online",
+                        "in_session": False,
+                    },
+                    conn_id=session.conn_id,
+                    seq=session.send_seq,
+                )
+                await session.websocket.send(heartbeat)
+
+    async def _read_session_messages(
+        self,
+        session: AuthenticatedConnection,
+        teacher: DiscoveredTeacher,
+    ) -> None:
+        while True:
+            raw_message = await session.websocket.recv()
+            await self._process_heartbeat_ack(session, teacher, raw_message)
+
+    async def _process_heartbeat_ack(
+        self,
+        session: AuthenticatedConnection,
+        teacher: DiscoveredTeacher,
+        raw_message: str | bytes | dict,
+    ) -> None:
+        try:
+            message = (
+                raw_message
+                if isinstance(raw_message, dict)
+                else self._decode_message(raw_message)
+            )
+        except ValueError:
+            await session.websocket.close(
+                code=4002,
+                reason="Invalid session message",
+            )
+            raise
+        if message.get("type") != "HEARTBEAT_ACK":
+            await session.websocket.close(
+                code=4002,
+                reason="Unexpected session message",
+            )
+            raise ValueError(
+                f"Unexpected session message type: {message.get('type')!r}",
+            )
         if (
                 not _is_session_envelope(
-                    ack,
+                    message,
                     message_type="HEARTBEAT_ACK",
                     sender=teacher.teacher_id,
                     recipient=self.device_uuid,
@@ -519,17 +620,35 @@ class AgentClient:
                     seq=session.recv_seq + 1,
                 )
                 or not verify_envelope(
-            ack,
+            message,
             self.teacher_public_key,
             expected_key_id=key_id(self.teacher_public_key),
         )
         ):
+            await session.websocket.close(
+                code=4002,
+                reason="Invalid HEARTBEAT_ACK",
+            )
             raise ValueError("Received an invalid HEARTBEAT_ACK")
 
-        session.recv_seq = ack["seq"]
+        session.recv_seq = message["seq"]
+        session.last_heartbeat_ack_at = time.monotonic()
         if not session.heartbeat_acknowledged:
             session.heartbeat_acknowledged = True
             self._retry_index = 0
+
+    @staticmethod
+    async def _stop_session_tasks(session: AuthenticatedConnection) -> None:
+        tasks = tuple(
+            task
+                for task in (session.reader_task, session.heartbeat_task)
+                if task is not None
+        )
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     def _message(
         self,

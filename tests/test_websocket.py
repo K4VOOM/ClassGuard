@@ -420,6 +420,25 @@ class TeacherServerTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(connection.wait_closed(), timeout=1)
         await self._wait_until(lambda: DEVICE_UUID not in self.server.sessions)
 
+    async def test_unsupported_session_message_closes_connection(self) -> None:
+        connection = await connect(f"ws://127.0.0.1:{self.server.port}")
+        _, _, conn_id = await self._handshake(connection)
+
+        await connection.send(
+            _signed_message(
+                self.agent_private_key,
+                "CMD_ACK",
+                DEVICE_UUID,
+                TEACHER_ID,
+                {"ref_msg_id": str(uuid4())},
+                conn_id=conn_id,
+                seq=1,
+            ),
+        )
+
+        await asyncio.wait_for(connection.wait_closed(), timeout=1)
+        await self._wait_until(lambda: DEVICE_UUID not in self.server.sessions)
+
     async def test_heartbeat_timeout_marks_device_offline(self) -> None:
         self.server_task.cancel()
         with self.assertRaises(asyncio.CancelledError):
@@ -691,35 +710,43 @@ class AgentClientTests(unittest.IsolatedAsyncioTestCase):
         class FakeWebSocket:
             def __init__(self) -> None:
                 self.sent: list[str] = []
-                self.ack: str | None = None
+                self.messages: asyncio.Queue[str] = asyncio.Queue()
                 self.closed = False
+                self.ack_heartbeats = True
 
             async def send(self, raw: str) -> None:
                 self.sent.append(raw)
                 message = json.loads(raw)
                 if message["type"] == "HELLO":
-                    self.ack = json.dumps(
-                        sign_envelope(
-                            make_envelope(
-                                message_type="HELLO_ACK",
-                                msg_id=str(uuid4()),
-                                nonce=secrets.token_hex(16),
-                                sender=TEACHER_ID,
-                                recipient=DEVICE_UUID,
-                                payload={
-                                    "client_nonce": message["payload"]["client_nonce"],
-                                    "server_nonce": secrets.token_hex(32),
-                                },
-                            ),
+                    self.messages.put_nowait(
+                        _signed_message(
                             signing_key,
+                            "HELLO_ACK",
+                            TEACHER_ID,
+                            DEVICE_UUID,
+                            {
+                                "client_nonce": message["payload"]["client_nonce"],
+                                "server_nonce": secrets.token_hex(32),
+                            },
+                        ),
+                    )
+                elif message["type"] == "HEARTBEAT" and self.ack_heartbeats:
+                    self.messages.put_nowait(
+                        _signed_message(
+                            signing_key,
+                            "HEARTBEAT_ACK",
+                            TEACHER_ID,
+                            DEVICE_UUID,
+                            {"server_ts": 1, "policy_ver": "dev"},
+                            conn_id=message["conn_id"],
+                            seq=message["seq"],
                         ),
                     )
 
             async def recv(self) -> str:
-                assert self.ack is not None
-                return self.ack
+                return await self.messages.get()
 
-            async def close(self) -> None:
+            async def close(self, **kwargs) -> None:
                 self.closed = True
 
         return FakeWebSocket()
@@ -775,6 +802,8 @@ class AgentClientTests(unittest.IsolatedAsyncioTestCase):
                 self.hello_ack: str | None = None
                 self.heartbeat_ack: str | None = None
                 self.hello_ack_received = False
+                self.heartbeat_ack_ready = asyncio.Event()
+                self.heartbeat_ack_received = False
                 self.confirm_count = 0
                 self.closed = False
 
@@ -807,6 +836,7 @@ class AgentClientTests(unittest.IsolatedAsyncioTestCase):
                         conn_id=message["conn_id"],
                         seq=message["seq"],
                     )
+                    self.heartbeat_ack_ready.set()
 
             async def recv(self) -> str:
                 if not self.hello_ack_received:
@@ -814,10 +844,14 @@ class AgentClientTests(unittest.IsolatedAsyncioTestCase):
                     await both_hellos_sent.wait()
                     self.hello_ack_received = True
                     return self.hello_ack
+                if self.heartbeat_ack_received:
+                    await asyncio.Future()
+                await self.heartbeat_ack_ready.wait()
                 assert self.heartbeat_ack is not None
+                self.heartbeat_ack_received = True
                 return self.heartbeat_ack
 
-            async def close(self) -> None:
+            async def close(self, **kwargs) -> None:
                 self.closed = True
 
         first = AcknowledgingWebSocket()
@@ -841,6 +875,7 @@ class AgentClientTests(unittest.IsolatedAsyncioTestCase):
         loser = second if winner is first else first
         await self._wait_until(lambda: loser.closed)
         self.assertTrue(loser.closed)
+        await client._stop_session_tasks(session)
         await session.websocket.close()
         await client._stop_cleanup_tasks()
 
@@ -871,6 +906,7 @@ class AgentClientTests(unittest.IsolatedAsyncioTestCase):
 
         client._prepare_handshake = record_attempt
         websocket = self._fake_teacher_websocket(self.teacher_private_key)
+        websocket.ack_heartbeats = False
         with (
             patch(
                 "classguard.agent.client.connect",
@@ -929,7 +965,7 @@ class AgentClientTests(unittest.IsolatedAsyncioTestCase):
                     return self.hello_ack
                 await asyncio.Future()
 
-            async def close(self) -> None:
+            async def close(self, **kwargs) -> None:
                 self.closed = True
 
         websockets = (SilentAfterHelloAckWebSocket(), SilentAfterHelloAckWebSocket())
@@ -1155,8 +1191,10 @@ class AgentClientTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_missing_heartbeat_ack_times_out(self) -> None:
         class NoAckConnection:
+            sent: list[str] = []
+
             async def send(self, message: str) -> None:
-                return None
+                self.sent.append(message)
 
             async def recv(self) -> str:
                 await asyncio.Future()
@@ -1165,10 +1203,105 @@ class AgentClientTests(unittest.IsolatedAsyncioTestCase):
         client._retry_index = 3
         teacher = DiscoveredTeacher(TEACHER_ID, "127.0.0.1", 8765, 1)
         session = AuthenticatedConnection(NoAckConnection(), "test-conn")
-        with patch("classguard.agent.client.HEARTBEAT_ACK_TIMEOUT_SECONDS", 0.02):
+        session.heartbeat_acknowledged = True
+        session.last_heartbeat_ack_at = time.monotonic()
+        with (
+            patch("classguard.agent.client.HEARTBEAT_INTERVAL_SECONDS", 0.005),
+            patch("classguard.agent.client.HEARTBEAT_ACK_TIMEOUT_SECONDS", 0.02),
+        ):
             with self.assertRaisesRegex(TimeoutError, "No HEARTBEAT_ACK"):
                 await client._heartbeat_session(session, teacher)
         self.assertEqual(client._retry_index, 3)
+        self.assertGreaterEqual(len(session.websocket.sent), 1)
+
+    async def test_missing_heartbeat_ack_reconnects(self) -> None:
+        class NoAckConnection:
+            async def send(self, message: str) -> None:
+                return None
+
+            async def recv(self) -> str:
+                await asyncio.Future()
+
+            async def close(self) -> None:
+                return None
+
+        client = self._client()
+        teacher = DiscoveredTeacher(TEACHER_ID, "127.0.0.1", 8765, 1)
+        first_session = AuthenticatedConnection(NoAckConnection(), "first")
+        first_session.heartbeat_acknowledged = True
+        first_session.last_heartbeat_ack_at = time.monotonic()
+        second_session = AuthenticatedConnection(NoAckConnection(), "second")
+        reconnected = asyncio.Event()
+        session_calls = 0
+        original_heartbeat_session = client._heartbeat_session
+
+        async def heartbeat_session(session, session_teacher):
+            nonlocal session_calls
+            session_calls += 1
+            if session_calls == 1:
+                await original_heartbeat_session(session, session_teacher)
+            reconnected.set()
+            raise asyncio.CancelledError
+
+        client._next_round = AsyncMock(return_value=CandidateRound(None, (teacher,)))
+        client._attempt_round = AsyncMock(
+            side_effect=((first_session, teacher), (second_session, teacher)),
+        )
+        client._heartbeat_session = heartbeat_session
+        client_task = asyncio.create_task(client.run())
+        try:
+            with (
+                patch("classguard.agent.client.HEARTBEAT_INTERVAL_SECONDS", 0.005),
+                patch("classguard.agent.client.HEARTBEAT_ACK_TIMEOUT_SECONDS", 0.02),
+                patch("classguard.agent.client.RETRY_DELAYS_SECONDS", (0.001,)),
+            ):
+                await asyncio.wait_for(reconnected.wait(), timeout=1)
+        finally:
+            if not client_task.done():
+                client_task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await client_task
+        self.assertEqual(client._attempt_round.await_count, 2)
+
+    async def test_invalid_ack_type_and_sequence_close_agent_connection(self) -> None:
+        class InvalidAckConnection:
+            def __init__(self) -> None:
+                self.close_args: tuple[int, str] | None = None
+
+            async def close(self, *, code: int, reason: str) -> None:
+                self.close_args = (code, reason)
+
+        client = self._client()
+        teacher = DiscoveredTeacher(TEACHER_ID, "127.0.0.1", 8765, 1)
+        cases = (
+            ("CMD_ACK", 1),
+            ("HEARTBEAT_ACK", 2),
+        )
+        for message_type, seq in cases:
+            with self.subTest(message_type=message_type, seq=seq):
+                websocket = InvalidAckConnection()
+                session = AuthenticatedConnection(websocket, "test-conn")
+                message = _signed_message(
+                    self.teacher_private_key,
+                    message_type,
+                    TEACHER_ID,
+                    DEVICE_UUID,
+                    {"server_ts": 1, "policy_ver": "dev"},
+                    conn_id=session.conn_id,
+                    seq=seq,
+                )
+                with self.assertRaises(ValueError):
+                    await client._process_heartbeat_ack(
+                        session,
+                        teacher,
+                        message,
+                    )
+                self.assertEqual(
+                    websocket.close_args,
+                    (4002, "Unexpected session message")
+                    if message_type != "HEARTBEAT_ACK"
+                    else (4002, "Invalid HEARTBEAT_ACK"),
+                )
 
     async def test_initial_heartbeat_ack_uses_short_timeout(self) -> None:
         client = self._client()
@@ -1203,10 +1336,15 @@ class AgentClientTests(unittest.IsolatedAsyncioTestCase):
         conn_id = "test-conn"
 
         class AckConnection:
+            ack_sent = False
+
             async def send(self, message: str) -> None:
                 return None
 
             async def recv(self) -> str:
+                if self.ack_sent:
+                    await asyncio.Future()
+                self.ack_sent = True
                 return _signed_message(
                     self_teacher_key,
                     "HEARTBEAT_ACK",

@@ -7,7 +7,7 @@ import queue
 import secrets
 import time
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 from uuid import UUID, uuid4
@@ -54,6 +54,7 @@ class ClientSession:
     recv_seq: int = 0
     send_seq: int = 0
     online: bool = False
+    send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
 @dataclass(frozen=True)
@@ -302,68 +303,7 @@ class TeacherServer:
                     reason="Replaced by a newer connection",
                 )
 
-            while True:
-                remaining = self.heartbeat_timeout - (
-                    time.monotonic() - session.last_heartbeat
-                )
-                if remaining <= 0:
-                    return
-                try:
-                    raw_heartbeat = await asyncio.wait_for(
-                        connection.recv(),
-                        timeout=remaining,
-                    )
-                except TimeoutError:
-                    return
-
-                heartbeat = self._decode_message(raw_heartbeat)
-                heartbeat_payload = heartbeat.get("payload")
-                if (
-                    not _is_session_envelope(
-                        heartbeat,
-                        message_type="HEARTBEAT",
-                        sender=device_uuid,
-                        recipient=self.teacher_id,
-                        conn_id=session.conn_id,
-                        seq=session.recv_seq + 1,
-                    )
-                    or not verify_envelope(
-                        heartbeat,
-                        session.agent_public_key,
-                        expected_key_id=key_id(session.agent_public_key),
-                    )
-                    or not isinstance(heartbeat_payload, dict)
-                ):
-                    logger.warning(
-                        "Device %s sent invalid HEARTBEAT",
-                        session.pc_id,
-                    )
-                    await connection.close(code=4002, reason="Invalid HEARTBEAT")
-                    return
-
-                session.recv_seq = heartbeat["seq"]
-                session.last_heartbeat = time.monotonic()
-                if not session.online:
-                    session.online = True
-                    logger.info("Device %s is online", pc_id)
-                    current_device = self.devices[device_uuid]
-                    if not current_device.online:
-                        self._publish_device(
-                            DeviceState(
-                                device_uuid=device_uuid,
-                                pc_id=pc_id,
-                                online=True,
-                                status_since=time.time(),
-                            ),
-                        )
-                session.send_seq += 1
-                await connection.send(
-                    self._heartbeat_ack(
-                        device_uuid,
-                        session.conn_id,
-                        session.send_seq,
-                    ),
-                )
+            await self._read_session_messages(session)
         except ConnectionClosed:
             pass
         except TimeoutError:
@@ -373,7 +313,7 @@ class TeacherServer:
             await connection.close(code=4002, reason="Invalid message")
         finally:
             if session is not None and self.sessions.get(
-                session.device_uuid,
+                    session.device_uuid,
             ) is session:
                 del self.sessions[session.device_uuid]
                 logger.info("Device %s is offline", session.pc_id)
@@ -387,6 +327,85 @@ class TeacherServer:
                             status_since=time.time(),
                         ),
                     )
+
+    async def _read_session_messages(self, session: ClientSession) -> None:
+        while True:
+            remaining = self.heartbeat_timeout - (
+                    time.monotonic() - session.last_heartbeat
+            )
+            if remaining <= 0:
+                return
+            try:
+                raw_message = await asyncio.wait_for(
+                    session.connection.recv(),
+                    timeout=remaining,
+                )
+            except TimeoutError:
+                return
+
+            message = self._decode_message(raw_message)
+            if message.get("type") != "HEARTBEAT":
+                logger.warning(
+                    "Device %s sent unsupported message type %r",
+                    session.pc_id,
+                    message.get("type"),
+                )
+                await session.connection.close(
+                    code=4002,
+                    reason="Unsupported message type",
+                )
+                return
+            payload = message.get("payload")
+            if (
+                    not _is_session_envelope(
+                        message,
+                        message_type="HEARTBEAT",
+                        sender=session.device_uuid,
+                        recipient=self.teacher_id,
+                        conn_id=session.conn_id,
+                        seq=session.recv_seq + 1,
+                    )
+                    or not verify_envelope(
+                message,
+                session.agent_public_key,
+                expected_key_id=key_id(session.agent_public_key),
+            )
+                    or not isinstance(payload, dict)
+            ):
+                logger.warning(
+                    "Device %s sent invalid HEARTBEAT",
+                    session.pc_id,
+                )
+                await session.connection.close(
+                    code=4002,
+                    reason="Invalid HEARTBEAT",
+                )
+                return
+
+            session.recv_seq = message["seq"]
+            session.last_heartbeat = time.monotonic()
+            if not session.online:
+                session.online = True
+                logger.info("Device %s is online", session.pc_id)
+                current_device = self.devices[session.device_uuid]
+                if not current_device.online:
+                    self._publish_device(
+                        DeviceState(
+                            device_uuid=session.device_uuid,
+                            pc_id=session.pc_id,
+                            online=True,
+                            status_since=time.time(),
+                        ),
+                    )
+
+            async with session.send_lock:
+                session.send_seq += 1
+                ack = self._heartbeat_ack(
+                    session.device_uuid,
+                    session.conn_id,
+                    session.send_seq,
+                )
+                await session.connection.send(ack)
 
     def _signed_message(
         self,
