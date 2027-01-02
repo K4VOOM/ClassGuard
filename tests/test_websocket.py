@@ -1263,7 +1263,7 @@ class AgentClientTests(unittest.IsolatedAsyncioTestCase):
                 await client_task
         self.assertEqual(client._attempt_round.await_count, 2)
 
-    async def test_invalid_ack_type_and_sequence_close_agent_connection(self) -> None:
+    async def test_invalid_ack_type_and_sequence_are_rejected(self) -> None:
         class InvalidAckConnection:
             def __init__(self) -> None:
                 self.close_args: tuple[int, str] | None = None
@@ -1291,17 +1291,43 @@ class AgentClientTests(unittest.IsolatedAsyncioTestCase):
                     seq=seq,
                 )
                 with self.assertRaises(ValueError):
-                    await client._process_heartbeat_ack(
+                    await client._process_session_message(
                         session,
                         teacher,
                         message,
                     )
-                self.assertEqual(
-                    websocket.close_args,
-                    (4002, "Unexpected session message")
-                    if message_type != "HEARTBEAT_ACK"
-                    else (4002, "Invalid HEARTBEAT_ACK"),
-                )
+                self.assertIsNone(websocket.close_args)
+
+    async def test_session_messages_share_one_locked_sequence(self) -> None:
+        class RecordingConnection:
+            def __init__(self) -> None:
+                self.sent: list[str] = []
+
+            async def send(self, message: str) -> None:
+                self.sent.append(message)
+
+        client = self._client()
+        teacher = DiscoveredTeacher(TEACHER_ID, "127.0.0.1", 8765, 1)
+        websocket = RecordingConnection()
+        session = AuthenticatedConnection(websocket, "test-conn")
+        await client._send_session_message(
+            session,
+            teacher,
+            "HEARTBEAT",
+            {"status": "online", "in_session": False},
+        )
+        await client._send_session_message(
+            session,
+            teacher,
+            "CMD_ACK",
+            {"ref_msg_id": str(uuid4())},
+        )
+
+        sent = [json.loads(message) for message in websocket.sent]
+        self.assertEqual(
+            [(message["type"], message["seq"]) for message in sent],
+            [("HEARTBEAT", 1), ("CMD_ACK", 2)],
+        )
 
     async def test_initial_heartbeat_ack_uses_short_timeout(self) -> None:
         client = self._client()

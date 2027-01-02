@@ -518,19 +518,15 @@ class AgentClient:
     ) -> None:
         if timeout is None:
             timeout = HEARTBEAT_ACK_TIMEOUT_SECONDS
-        async with session.send_lock:
-            session.send_seq += 1
-            heartbeat = self._message(
-                "HEARTBEAT",
-                teacher.teacher_id,
-                {
-                    "status": "online",
-                    "in_session": False,
-                },
-                conn_id=session.conn_id,
-                seq=session.send_seq,
-            )
-            await session.websocket.send(heartbeat)
+        await self._send_session_message(
+            session,
+            teacher,
+            "HEARTBEAT",
+            {
+                "status": "online",
+                "in_session": False,
+            },
+        )
         try:
             raw_ack = await asyncio.wait_for(
                 session.websocket.recv(),
@@ -542,7 +538,25 @@ class AgentClient:
                 f"{timeout:g} seconds",
             ) from exc
 
-        await self._process_heartbeat_ack(session, teacher, raw_ack)
+        await self._process_session_message(session, teacher, raw_ack)
+
+    async def _send_session_message(
+        self,
+        session: AuthenticatedConnection,
+        teacher: DiscoveredTeacher,
+        message_type: str,
+        payload: dict[str, object],
+    ) -> None:
+        async with session.send_lock:
+            session.send_seq += 1
+            message = self._message(
+                message_type,
+                teacher.teacher_id,
+                payload,
+                conn_id=session.conn_id,
+                seq=session.send_seq,
+            )
+            await session.websocket.send(message)
 
     async def _send_heartbeats(
         self,
@@ -561,19 +575,15 @@ class AgentClient:
                     "No HEARTBEAT_ACK received within "
                     f"{HEARTBEAT_ACK_TIMEOUT_SECONDS:g} seconds",
                 )
-            async with session.send_lock:
-                session.send_seq += 1
-                heartbeat = self._message(
-                    "HEARTBEAT",
-                    teacher.teacher_id,
-                    {
-                        "status": "online",
-                        "in_session": False,
-                    },
-                    conn_id=session.conn_id,
-                    seq=session.send_seq,
-                )
-                await session.websocket.send(heartbeat)
+            await self._send_session_message(
+                session,
+                teacher,
+                "HEARTBEAT",
+                {
+                    "status": "online",
+                    "in_session": False,
+                },
+            )
 
     async def _read_session_messages(
         self,
@@ -582,56 +592,58 @@ class AgentClient:
     ) -> None:
         while True:
             raw_message = await session.websocket.recv()
-            await self._process_heartbeat_ack(session, teacher, raw_message)
+            await self._process_session_message(session, teacher, raw_message)
 
-    async def _process_heartbeat_ack(
+    async def _process_session_message(
         self,
         session: AuthenticatedConnection,
         teacher: DiscoveredTeacher,
         raw_message: str | bytes | dict,
     ) -> None:
-        try:
-            message = (
-                raw_message
-                if isinstance(raw_message, dict)
-                else self._decode_message(raw_message)
-            )
-        except ValueError:
-            await session.websocket.close(
-                code=4002,
-                reason="Invalid session message",
-            )
-            raise
-        if message.get("type") != "HEARTBEAT_ACK":
-            await session.websocket.close(
-                code=4002,
-                reason="Unexpected session message",
-            )
-            raise ValueError(
-                f"Unexpected session message type: {message.get('type')!r}",
-            )
+        message = self._validate_session_message(
+            session,
+            teacher,
+            raw_message,
+        )
+        session.recv_seq = message["seq"]
+        message_type = message["type"]
+        if message_type == "HEARTBEAT_ACK":
+            self._process_heartbeat_ack(session)
+            return
+        raise ValueError(f"Unsupported session message type: {message_type!r}")
+
+    def _validate_session_message(
+        self,
+        session: AuthenticatedConnection,
+        teacher: DiscoveredTeacher,
+        raw_message: str | bytes | dict,
+    ) -> dict:
+        message = (
+            raw_message
+            if isinstance(raw_message, dict)
+            else self._decode_message(raw_message)
+        )
+        message_type = message.get("type")
         if (
-                not _is_session_envelope(
-                    message,
-                    message_type="HEARTBEAT_ACK",
-                    sender=teacher.teacher_id,
-                    recipient=self.device_uuid,
-                    conn_id=session.conn_id,
-                    seq=session.recv_seq + 1,
-                )
+                not isinstance(message_type, str)
+                or not _is_session_envelope(
+            message,
+            message_type=message_type,
+            sender=teacher.teacher_id,
+            recipient=self.device_uuid,
+            conn_id=session.conn_id,
+            seq=session.recv_seq + 1,
+        )
                 or not verify_envelope(
             message,
             self.teacher_public_key,
             expected_key_id=key_id(self.teacher_public_key),
         )
         ):
-            await session.websocket.close(
-                code=4002,
-                reason="Invalid HEARTBEAT_ACK",
-            )
-            raise ValueError("Received an invalid HEARTBEAT_ACK")
+            raise ValueError("Received an invalid session message")
+        return message
 
-        session.recv_seq = message["seq"]
+    def _process_heartbeat_ack(self, session: AuthenticatedConnection) -> None:
         session.last_heartbeat_ack_at = time.monotonic()
         if not session.heartbeat_acknowledged:
             session.heartbeat_acknowledged = True

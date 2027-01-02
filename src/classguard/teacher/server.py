@@ -344,45 +344,12 @@ class TeacherServer:
                 return
 
             message = self._decode_message(raw_message)
-            if message.get("type") != "HEARTBEAT":
-                logger.warning(
-                    "Device %s sent unsupported message type %r",
-                    session.pc_id,
-                    message.get("type"),
-                )
-                await session.connection.close(
-                    code=4002,
-                    reason="Unsupported message type",
-                )
-                return
-            payload = message.get("payload")
-            if (
-                    not _is_session_envelope(
-                        message,
-                        message_type="HEARTBEAT",
-                        sender=session.device_uuid,
-                        recipient=self.teacher_id,
-                        conn_id=session.conn_id,
-                        seq=session.recv_seq + 1,
-                    )
-                    or not verify_envelope(
-                message,
-                session.agent_public_key,
-                expected_key_id=key_id(session.agent_public_key),
-            )
-                    or not isinstance(payload, dict)
-            ):
-                logger.warning(
-                    "Device %s sent invalid HEARTBEAT",
-                    session.pc_id,
-                )
-                await session.connection.close(
-                    code=4002,
-                    reason="Invalid HEARTBEAT",
-                )
-                return
-
+            message = self._validate_session_message(session, message)
             session.recv_seq = message["seq"]
+            if message["type"] != "HEARTBEAT":
+                raise ValueError(
+                    f"Unsupported session message type: {message['type']!r}",
+                )
             session.last_heartbeat = time.monotonic()
             if not session.online:
                 session.online = True
@@ -406,6 +373,31 @@ class TeacherServer:
                     session.send_seq,
                 )
                 await session.connection.send(ack)
+
+    def _validate_session_message(
+        self,
+        session: ClientSession,
+        message: dict,
+    ) -> dict:
+        message_type = message.get("type")
+        if (
+                not isinstance(message_type, str)
+                or not _is_session_envelope(
+            message,
+            message_type=message_type,
+            sender=session.device_uuid,
+            recipient=self.teacher_id,
+            conn_id=session.conn_id,
+            seq=session.recv_seq + 1,
+        )
+                or not verify_envelope(
+            message,
+            session.agent_public_key,
+            expected_key_id=key_id(session.agent_public_key),
+        )
+        ):
+            raise ValueError("Received an invalid session message")
+        return message
 
     def _signed_message(
         self,
